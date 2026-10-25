@@ -4,6 +4,7 @@ package magalucloud
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -128,11 +129,14 @@ type m2Fake struct {
 	// quota, when set, is how many VMs may hold quota at once, the
 	// pre-existing ones included. A create beyond it is refused with HTTP
 	// 403 and quotaSlug at the root of the body or, with quotaAsync,
-	// accepted and then shown in status creating_error_quota_instance with
-	// quotaSlug as the VM's error.
-	quota      int
-	quotaAsync bool
-	quotaSlug  string
+	// accepted and then shown in status quotaStatus (by default
+	// creating_error_quota_instance) with quotaSlug and quotaMessage as the
+	// VM's error.
+	quota        int
+	quotaAsync   bool
+	quotaSlug    string
+	quotaStatus  string
+	quotaMessage string
 	// labelRule, when set, refuses with a 422 "generic" every VM create
 	// whose labels it matches; foldLabels lowercases the labels a VM keeps.
 	// maxProbeVMs is the most m2t-probe- VMs alive at once.
@@ -144,6 +148,9 @@ type m2Fake struct {
 	stuckProbeDeletes int
 	// rateLimitLabel answers 429 to every VM create that has this label.
 	rateLimitLabel string
+	// external are the IDs of resources a scenario adds as another
+	// workload's: the audit treats them as pre-existing.
+	external []string
 	// ledgerPath is checked on every helper create: its last line must be
 	// the intent of that create.
 	ledgerPath string
@@ -163,12 +170,15 @@ func m2InstallFake(t *testing.T, f *m2Fake) *m2Fake {
 	prevResolve, prevResolveFor := m2ResolveEvery, m2ResolveFor
 	prevNeed, prevT10Need, prevT10Poll := m2Session1Need, m2T10Need, m2T10Poll
 	prevT10Ready, prevT10Gone, prevT04bNeed := m2T10ReadyFor, m2T10GoneFor, m2T04bNeed
+	prevT10Sample, prevT10Sleep := m2T10SampleFor, m2T10Sleep
 	prevT04bRunning, prevT04bDelete := m2T04bRunningFor, m2T04bDeleteFor
 	prevListedFor, prevListedPoll := m2ListedFor, m2ListedPoll
 	m2RecheckEvery, m2RecheckFor = 10*time.Millisecond, 3*time.Second
 	m2ResolveEvery, m2ResolveFor = 10*time.Millisecond, 200*time.Millisecond
 	m2Session1Need, m2T10Need, m2T10Poll = 0, 0, 10*time.Millisecond
 	m2T10ReadyFor, m2T10GoneFor, m2T04bNeed = 2*time.Second, 2*time.Second, 0
+	// The plugin's creation pause is waited out by moving its clock.
+	m2T10SampleFor, m2T10Sleep = 2*time.Second, func(q *m2T10, d time.Duration) { q.skew.Add(int64(d)) }
 	m2T04bRunningFor, m2T04bDeleteFor = 2*time.Second, 2*time.Second
 	m2ListedFor, m2ListedPoll = 300*time.Millisecond, 10*time.Millisecond
 	t.Cleanup(func() {
@@ -177,6 +187,7 @@ func m2InstallFake(t *testing.T, f *m2Fake) *m2Fake {
 		m2ResolveEvery, m2ResolveFor = prevResolve, prevResolveFor
 		m2Session1Need, m2T10Need, m2T10Poll = prevNeed, prevT10Need, prevT10Poll
 		m2T10ReadyFor, m2T10GoneFor, m2T04bNeed = prevT10Ready, prevT10Gone, prevT04bNeed
+		m2T10SampleFor, m2T10Sleep = prevT10Sample, prevT10Sleep
 		m2T04bRunningFor, m2T04bDeleteFor = prevT04bRunning, prevT04bDelete
 		m2ListedFor, m2ListedPoll = prevListedFor, prevListedPoll
 	})
@@ -377,7 +388,7 @@ func (f *m2Fake) vmJSON(vm *m2FakeVM) map[string]any {
 		"created_at": vm.CreatedAt.Format(time.RFC3339Nano), "network": map[string]any{"interfaces": []any{iface}},
 		"machine_type": map[string]any{"id": "t1", "name": "BV1-1-10", "vcpus": 1, "ram": 1024, "disk": 10}}
 	if vm.ErrorSlug != "" {
-		out["error"] = map[string]string{"slug": vm.ErrorSlug, "message": "tenant acme-corp has no quota left"}
+		out["error"] = map[string]string{"slug": vm.ErrorSlug, "message": cmp.Or(f.quotaMessage, "tenant acme-corp has no quota left")}
 	}
 	return out
 }
@@ -509,7 +520,7 @@ func (f *m2Fake) route(method, path string, q url.Values, body []byte, helper bo
 				return http.StatusForbidden, errBody(f.quotaSlug)
 			}
 			vm := f.newVM(req, req.Labels)
-			vm.State, vm.Status, vm.ErrorSlug = "error", "creating_error_quota_instance", f.quotaSlug
+			vm.State, vm.Status, vm.ErrorSlug = "error", cmp.Or(f.quotaStatus, "creating_error_quota_instance"), f.quotaSlug
 			return http.StatusCreated, m2FakeJSON(map[string]string{"id": vm.ID})
 		}
 		st, create := f.refuse(m2TypeVM, helper)
@@ -723,10 +734,10 @@ func m2FakeAuditProblems(f *m2Fake, env *m2Env, extra ...string) []string {
 	var problems []string
 	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 	pre := map[string]bool{}
-	for _, id := range slices.Concat(m2FakePreexisting, extra) {
+	f.mu.Lock()
+	for _, id := range slices.Concat(m2FakePreexisting, extra, f.external) {
 		pre[id] = true
 	}
-	f.mu.Lock()
 	var left []string
 	for _, vm := range f.vms {
 		switch {

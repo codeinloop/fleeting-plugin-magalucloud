@@ -346,6 +346,9 @@ func TestResolveCopiesOptionalFields(t *testing.T) {
 	}
 }
 
+// labelFormMsg ends the error of a label in a form the Magalu API refuses.
+const labelFormMsg = "must have only lowercase letters, digits and hyphens, and start and end with a letter or digit"
+
 func TestResolveValidation(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -393,8 +396,24 @@ func TestResolveValidation(t *testing.T) {
 		// labels (D-036)
 		{"label valid", func(c *PluginConfig) { c.Labels = []string{"team-ci"} }, ""},
 		{"label 63 chars", func(c *PluginConfig) { c.Labels = []string{strings.Repeat("x", 63)} }, ""},
-		{"label 63 multibyte chars", func(c *PluginConfig) { c.Labels = []string{strings.Repeat("é", 63)} }, ""},
+		{"label 63 chars, all forms", func(c *PluginConfig) { c.Labels = []string{"a0-" + strings.Repeat("x", 59) + "9"} }, ""},
+		{"label 1 char", func(c *PluginConfig) { c.Labels = []string{"7"} }, ""},
+		{"label 63 multibyte chars", func(c *PluginConfig) { c.Labels = []string{strings.Repeat("é", 63)} }, labelFormMsg},
 		{"label 64 chars", func(c *PluginConfig) { c.Labels = []string{strings.Repeat("x", 64)} }, "at most 63 characters"},
+		// Formats the Magalu API refuses with a 422.
+		{"label key=value", func(c *PluginConfig) { c.Labels = []string{"k=v"} }, `labels[0] "k=v" ` + labelFormMsg},
+		{"label env=prod", func(c *PluginConfig) { c.Labels = []string{"env=prod"} }, labelFormMsg},
+		{"label colon", func(c *PluginConfig) { c.Labels = []string{"a:b"} }, labelFormMsg},
+		{"label slash", func(c *PluginConfig) { c.Labels = []string{"x/y"} }, labelFormMsg},
+		{"label dot", func(c *PluginConfig) { c.Labels = []string{"a.b"} }, labelFormMsg},
+		{"label dot team.ci", func(c *PluginConfig) { c.Labels = []string{"team.ci"} }, labelFormMsg},
+		{"label underscore", func(c *PluginConfig) { c.Labels = []string{"a_b"} }, labelFormMsg},
+		{"label upper case", func(c *PluginConfig) { c.Labels = []string{"M2-Case"} }, labelFormMsg},
+		{"label title case", func(c *PluginConfig) { c.Labels = []string{"Prod"} }, labelFormMsg},
+		{"label non-ASCII", func(c *PluginConfig) { c.Labels = []string{"ação"} }, labelFormMsg},
+		{"label leading hyphen", func(c *PluginConfig) { c.Labels = []string{"-ci"} }, labelFormMsg},
+		{"label trailing hyphen", func(c *PluginConfig) { c.Labels = []string{"ci-"} }, labelFormMsg},
+		{"label second of two", func(c *PluginConfig) { c.Labels = []string{"team-ci", "Prod"} }, `labels[1] "Prod" ` + labelFormMsg},
 		{"label empty", func(c *PluginConfig) { c.Labels = []string{""} }, "labels[0] must not be empty"},
 		{"label space", func(c *PluginConfig) { c.Labels = []string{"a b"} }, "whitespace"},
 		{"label tab", func(c *PluginConfig) { c.Labels = []string{"a\tb"} }, "whitespace"},
@@ -403,7 +422,8 @@ func TestResolveValidation(t *testing.T) {
 		{"label reserved prefix title case", func(c *PluginConfig) { c.Labels = []string{"Fleeting-Group-x"} }, "reserved prefix"},
 		{"label reserved prefix upper case", func(c *PluginConfig) { c.Labels = []string{"FLEETING-GROUP-x"} }, "reserved prefix"},
 		{"label reserved prefix mixed case", func(c *PluginConfig) { c.Labels = []string{"fleeting-GROUP-ci"} }, "reserved prefix"},
-		{"label shorter than prefix", func(c *PluginConfig) { c.Labels = []string{"FLEETING"} }, ""},
+		{"label shorter than prefix", func(c *PluginConfig) { c.Labels = []string{"fleeting"} }, ""},
+		{"label shorter than prefix, upper case", func(c *PluginConfig) { c.Labels = []string{"FLEETING"} }, labelFormMsg},
 		{"label prefix without hyphen ok", func(c *PluginConfig) { c.Labels = []string{"fleeting-groupie"} }, ""},
 		{"label duplicate", func(c *PluginConfig) { c.Labels = []string{"a", "b", "a"} }, `labels[2] "a" is a duplicate`},
 

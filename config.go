@@ -51,6 +51,14 @@ const (
 // groupNameRE validates the group name (D-027).
 var groupNameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$`)
 
+// labelRE is the form of an extra label: lowercase letters, digits and
+// hyphens, 1 to 63 characters, starting and ending with a letter or digit.
+// The Magalu API refuses a VM create whose labels have other characters,
+// such as "=", ":", "/", ".", "_", upper case or non-ASCII letters, with a
+// 422; nothing measured the rule for a leading or trailing hyphen, so it is
+// refused too. The group label, fleeting-group-<name>, has this form.
+var labelRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
 // Secret holds a sensitive string such as the API key (SEC-001) or the
 // encoded user_data (SEC-002). Every rendering (String, GoString, fmt verbs,
 // JSON) yields a fixed redaction marker (D-037); only Value returns the raw
@@ -353,8 +361,10 @@ func hasReservedPrefix(label string) bool {
 	return len(label) >= len(GroupLabelPrefix) && strings.EqualFold(label[:len(GroupLabelPrefix)], GroupLabelPrefix)
 }
 
-// validateLabels checks the extra labels (D-036): non-empty, no whitespace,
-// at most 63 characters, not using the reserved group prefix, no duplicates.
+// validateLabels checks the extra labels: non-empty, no whitespace, at most
+// 63 characters, not using the reserved group prefix, in the form the
+// Magalu API accepts (labelRE), no duplicates. A label the API would refuse
+// would otherwise pass Init and make every create fail.
 func validateLabels(labels []string) ([]string, []error) {
 	var errs []error
 	seen := make(map[string]bool, len(labels))
@@ -369,6 +379,9 @@ func validateLabels(labels []string) ([]string, []error) {
 			errs = append(errs, fmt.Errorf("labels[%d] must have at most %d characters", i, maxLabelLength))
 		case hasReservedPrefix(l):
 			errs = append(errs, fmt.Errorf("labels[%d] %q must not use the reserved prefix %q", i, l, GroupLabelPrefix))
+		case !labelRE.MatchString(l):
+			errs = append(errs, fmt.Errorf("labels[%d] %q must have only lowercase letters, digits and hyphens, "+
+				"and start and end with a letter or digit", i, l))
 		case seen[l]:
 			errs = append(errs, fmt.Errorf("labels[%d] %q is a duplicate", i, l))
 		default:

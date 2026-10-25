@@ -69,8 +69,11 @@ var m2ChildScenarios = map[string]func(*testing.T) m2ChildReport{
 	"foreign-sg":      m2ChildForeignSG,
 	"listing-blind":   m2ChildListingBlind,
 	"short-deadline":  m2ChildShortDeadline,
-	"t10-no-quota":    m2ChildT10NoQuota,
+	"t10-no-limit":    m2ChildT10NoLimit,
 	"t10-lifetime":    m2ChildT10Lifetime,
+	"t10-unstable":    m2ChildT10Unstable,
+	"t10-moved":       m2ChildT10Moved,
+	"t10-freed-fails": m2ChildT10FreedFails,
 	"t04b-stuck":      m2ChildT04bStuck,
 	// Any label over 30 characters refuses the base labels; a third label is
 	// refused in the other.
@@ -287,7 +290,7 @@ func TestM2_FakeShortDeadlineRefused(t *testing.T) {
 	rep := m2RunChild(t, "short-deadline", 10*time.Minute)
 	for _, tc := range []struct{ name, timeout string }{
 		{"session1", "-timeout 160m"},
-		{"T10", "-timeout 50m"},
+		{"T10", "-timeout 60m"},
 		{"T04b", "-timeout 200m"},
 	} {
 		run := rep.Run(t, tc.name)

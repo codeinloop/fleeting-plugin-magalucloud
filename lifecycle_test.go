@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -902,19 +904,19 @@ func TestIncreaseSuccess(t *testing.T) {
 	}
 }
 
-// AC-005, REQ-010, REL-004: a failure that is not quota or capacity is
-// logged with its slug and the other creations go on.
+// A failure that is not quota or capacity is logged with its slug, and it
+// pauses new creations: the rest of the call is not sent.
 func TestIncreasePartialFailure(t *testing.T) {
 	f := newLifecycleFake()
 	f.FailNext(fake.MethodCreateInstance, fake.APIError(500, "internal_error"))
 	g, buf := initLifecycle(t, f, nil)
 
 	n, err := g.Increase(context.Background(), 3)
-	if n != 2 || err == nil || !strings.Contains(err.Error(), "internal_error") {
-		t.Fatalf("Increase(3) = %d, %v; want 2 and the error", n, err)
+	if n != 0 || err == nil || !strings.Contains(err.Error(), "internal_error") || !errors.Is(err, errCreationsPaused) {
+		t.Fatalf("Increase(3) = %d, %v; want 0, the error and the pause", n, err)
 	}
-	if c := f.CallCount(fake.MethodCreateInstance); c != 3 {
-		t.Errorf("%d creations attempted, want 3", c)
+	if c := f.CallCount(fake.MethodCreateInstance); c != 1 {
+		t.Errorf("%d creations attempted, want 1", c)
 	}
 	if logLine(buf.String(), "[ERROR]", "creating instance failed", "slug=internal_error") == "" {
 		t.Errorf("no error log with the slug:\n%s", buf.String())
@@ -952,6 +954,149 @@ func TestIncreaseQuotaStops(t *testing.T) {
 				t.Errorf("no stop warn:\n%s", logs)
 			}
 		})
+	}
+}
+
+// A failed create pauses new creations for creationPause. The warning names
+// the failure; every Increase until the pause ends sends nothing and says
+// why; creates work again once it is over.
+func TestCreationPauseAfterFailedCreate(t *testing.T) {
+	f := newLifecycleFake()
+	f.FailNext(fake.MethodCreateInstance, fake.APIError(500, "create_instance.error"))
+	g, buf := initLifecycle(t, f, nil)
+	ctx := context.Background()
+
+	if n, err := g.Increase(ctx, 3); n != 0 || !strings.Contains(fmt.Sprint(err), "create_instance.error") || !errors.Is(err, errCreationsPaused) {
+		t.Fatalf("Increase(3) = %d, %v; want 0, the error and the pause", n, err)
+	}
+	if line := logLine(buf.String(), "[WARN]", "pausing new creations", "http_status=500", "slug=create_instance.error"); line == "" {
+		t.Errorf("no pause warning with the failure:\n%s", buf.String())
+	}
+
+	advance(g, creationPause-time.Second)
+	n, err := g.Increase(ctx, 2)
+	if n != 0 || !errors.Is(err, errCreationsPaused) || !strings.Contains(err.Error(), "for 1s more after a creation failure") ||
+		!strings.Contains(err.Error(), "the tenant quota may be exhausted") {
+		t.Errorf("Increase during the pause = %d, %v", n, err)
+	}
+	if c := f.CallCount(fake.MethodCreateInstance); c != 1 {
+		t.Errorf("%d creates sent, want only the failed one", c)
+	}
+
+	advance(g, time.Second)
+	if n, err := g.Increase(ctx, 2); n != 2 || err != nil {
+		t.Errorf("Increase after the pause = %d, %v; want 2", n, err)
+	}
+	if c := strings.Count(buf.String(), "pausing new creations"); c != 1 {
+		t.Errorf("%d pause warnings, want 1", c)
+	}
+}
+
+// A VM that Update finds in a creation error pauses new creations; the
+// warning names the VM, its status and its error slug.
+func TestCreationPauseAfterCreationError(t *testing.T) {
+	f := newLifecycleFake()
+	failed := f.AddInstanceIn(memberName, "new", "creating_error", groupLabel)
+	f.SetError(failed, "create_instance.error", "An error occurred while creating your instance.")
+	g, buf := initLifecycle(t, f, nil)
+	ctx := context.Background()
+
+	update(t, g)
+	if logLine(buf.String(), "[WARN]", "pausing new creations", failed, "status=creating_error", "error_slug=create_instance.error") == "" {
+		t.Errorf("no pause warning with the VM:\n%s", buf.String())
+	}
+	if n, err := g.Increase(ctx, 1); n != 0 || !errors.Is(err, errCreationsPaused) {
+		t.Errorf("Increase during the pause = %d, %v", n, err)
+	}
+	if c := f.CallCount(fake.MethodCreateInstance); c != 0 {
+		t.Errorf("%d creates sent during the pause", c)
+	}
+	advance(g, creationPause)
+	if n, err := g.Increase(ctx, 1); n != 1 || err != nil {
+		t.Errorf("Increase after the pause = %d, %v; want 1", n, err)
+	}
+}
+
+// A new failure restarts the pause from its own time; the same failed VM
+// seen again by later Updates, still listed, does not.
+func TestCreationPauseRestarts(t *testing.T) {
+	f := newLifecycleFake()
+	failed := f.AddInstanceIn(memberName, "new", "creating_error", groupLabel)
+	f.FailFor(fake.MethodDeleteInstance, failed, fake.APIError(500, "internal")) // stays listed in its error
+	g, buf := initLifecycle(t, f, nil)
+	ctx := context.Background()
+
+	update(t, g) // pause until t0+1m
+	advance(g, 30*time.Second)
+	update(t, g) // the same VM: no new pause
+	if c := strings.Count(buf.String(), "pausing new creations"); c != 1 {
+		t.Errorf("%d pause warnings after seeing the same VM twice, want 1", c)
+	}
+	advance(g, 30*time.Second)
+	if n, err := g.Increase(ctx, 1); n != 1 || err != nil {
+		t.Fatalf("Increase 1m after the only failure = %d, %v; want 1", n, err)
+	}
+
+	f.FailNext(fake.MethodCreateInstance, fake.APIError(403, "create_error_quota_instance"))
+	if n, _ := g.Increase(ctx, 1); n != 0 {
+		t.Fatalf("a failing create was accepted")
+	}
+	advance(g, 40*time.Second)
+	f.AddInstanceIn("ci-0badf00d", "new", "creating_error", groupLabel)
+	update(t, g) // a new failure 40s into the pause restarts it
+	advance(g, 59*time.Second)
+	if n, err := g.Increase(ctx, 1); n != 0 || !errors.Is(err, errCreationsPaused) {
+		t.Errorf("Increase 59s after the restart = %d, %v; want the pause", n, err)
+	}
+	advance(g, time.Second)
+	if n, err := g.Increase(ctx, 1); n != 1 || err != nil {
+		t.Errorf("Increase 1m after the restart = %d, %v; want 1", n, err)
+	}
+	if c := strings.Count(buf.String(), "pausing new creations"); c != 3 {
+		t.Errorf("%d pause warnings, want 3: one per failure", c)
+	}
+}
+
+// A create cut short by the caller's own cancellation is not a creation
+// failure: it starts no pause.
+func TestCreationPauseNotOnCancel(t *testing.T) {
+	f := newLifecycleFake()
+	ctx, cancel := context.WithCancel(context.Background())
+	f.CreateInstanceFunc = func(_ context.Context, req mgcclient.CreateRequest) (string, error) {
+		cancel()
+		return "", fmt.Errorf("creating instance %s: %w", req.Name, context.Canceled)
+	}
+	g, buf := initLifecycle(t, f, nil)
+
+	if n, err := g.Increase(ctx, 2); n != 0 || !errors.Is(err, context.Canceled) || errors.Is(err, errCreationsPaused) {
+		t.Fatalf("Increase with a cancelled context = %d, %v", n, err)
+	}
+	if left := g.tracker.creationPauseLeft(g.clock()); left != 0 || strings.Contains(buf.String(), "pausing new creations") {
+		t.Errorf("a cancelled create paused creations for %s", left)
+	}
+	f.CreateInstanceFunc = nil
+	if n, err := g.Increase(context.Background(), 1); n != 1 || err != nil {
+		t.Errorf("Increase after the cancellation = %d, %v; want 1", n, err)
+	}
+}
+
+// Increase and Update may run at the same time: the pause is shared safely.
+func TestCreationPauseConcurrent(t *testing.T) {
+	f := newLifecycleFake()
+	f.AddInstanceIn(memberName, "new", "creating_error", groupLabel)
+	g, _ := initLifecycle(t, f, nil)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 20 {
+				_ = g.Update(context.Background(), func(string, provider.State) {})
+				_, _ = g.Increase(context.Background(), 1)
+			}
+		})
+	}
+	wg.Wait()
+	if c := f.CallCount(fake.MethodCreateInstance); c != 0 {
+		t.Errorf("%d creates sent while creations were paused", c)
 	}
 }
 
@@ -1100,6 +1245,7 @@ func TestNonMembersNeverDeleted(t *testing.T) {
 
 	got := update(t, g)
 	update(t, g)
+	advance(g, creationPause) // the member's creation error paused creations
 	if _, err := g.Increase(context.Background(), 1); err != nil {
 		t.Fatalf("Increase() = %v", err)
 	}
@@ -1197,7 +1343,13 @@ func TestNoSecretsInLifecycleLogs(t *testing.T) {
 	errs := make([]error, 0, 8)
 
 	update(t, g)
+	// Each creation failure pauses new creations: the failed VM above, then
+	// each failed create.
+	advance(g, creationPause)
 	_, err := g.Increase(ctx, 3)
+	errs = append(errs, err)
+	advance(g, creationPause)
+	_, err = g.Increase(ctx, 3)
 	errs = append(errs, err)
 	_, err = g.Decrease(ctx, []string{running, fake.ExampleID(404)})
 	errs = append(errs, err)
@@ -1207,7 +1359,8 @@ func TestNoSecretsInLifecycleLogs(t *testing.T) {
 
 	logs := buf.String()
 	requireLogs(t, logs, "instance group inventory", "creation_timeout", "create_error_quota_ram",
-		"create_error_quota_vcpu", "decrease done", "deleted leaked public IP", "cloud-init done")
+		"create_error_quota_vcpu", "decrease done", "deleted leaked public IP", "cloud-init done",
+		"pausing new creations")
 	secrets := []string{providerAPIKey, "USERDATA-AC008-marker", providerUserData, privateKeyMarker, testPassword}
 	if form := leakedSecret(logs, secrets...); form != "" {
 		t.Errorf("logs contain secret form %q:\n%s", form, logs)
@@ -1389,6 +1542,11 @@ func TestProvisionerCreationErrorConsumesPending(t *testing.T) {
 	cfg := validPluginConfig()
 	cfg.MaxSize = 3
 	g := newTestGroup(f, cfg)
+	// Each creation error pauses new creations: every round starts once the
+	// pause is over. The provisioner reads the clock from its own
+	// goroutines, so it is atomic.
+	var elapsed atomic.Int64
+	g.now = func() time.Time { return t0.Add(time.Duration(elapsed.Load())) }
 	p, err := fleeting.Init(context.Background(), hclog.NewNullLogger(), g,
 		fleeting.WithInstanceGroupSettings(validSettings()),
 		fleeting.WithUpdateInterval(10*time.Millisecond),
@@ -1401,6 +1559,7 @@ func TestProvisionerCreationErrorConsumesPending(t *testing.T) {
 
 	const rounds = 5 // more than max_size
 	for round := 1; round <= rounds; round++ {
+		elapsed.Add(int64(creationPause))
 		p.Request(1)
 		waitFor(t, fmt.Sprintf("creation %d", round), func() bool {
 			return f.CallCount(fake.MethodCreateInstance) >= round

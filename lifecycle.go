@@ -44,6 +44,15 @@ const publicIPWindow = 10 * time.Minute
 // self-deleted VM (D-061).
 const reissueBackoff = 60 * time.Second
 
+// creationPause is how long new creations stay paused after a creation
+// failure. It is fixed on purpose and not configurable: Magalu reports an
+// exhausted tenant quota as a generic creation error, so without a pause the
+// plugin would create, fail and delete a VM on every request of the runner.
+const creationPause = time.Minute
+
+// errCreationsPaused is returned by Increase while creations are paused.
+var errCreationsPaused = errors.New("creations are paused")
+
 // pendingIP is a public IPv4 to check once its VM is gone (D-023, D-059).
 type pendingIP struct {
 	address string
@@ -63,6 +72,26 @@ type tracker struct {
 	// pendingIPs maps a deleted VM's ID to its public IPv4 and creation
 	// time, checked once the VM is no longer listed (D-023, D-054, D-059).
 	pendingIPs map[string]pendingIP
+	// pausedUntil is when new creations may start again after the last
+	// creation failure; zero when none failed.
+	pausedUntil time.Time
+}
+
+// pauseCreations starts, or restarts, the creation pause at now and returns
+// when it ends.
+func (t *tracker) pauseCreations(now time.Time) time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.pausedUntil = now.Add(creationPause)
+	return t.pausedUntil
+}
+
+// creationPauseLeft returns how long creations stay paused at now, 0 when
+// they are not paused.
+func (t *tracker) creationPauseLeft(now time.Time) time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return max(t.pausedUntil.Sub(now), 0)
 }
 
 func newTracker() *tracker {
@@ -237,6 +266,10 @@ func (g *InstanceGroup) selfDelete(ctx context.Context, inst *mgcclient.Instance
 		g.logger.Error("instance creation failed, deleting it",
 			"instance", inst.ID, "status", inst.Status,
 			"error_slug", red.redact(inst.ErrorSlug), "error_message", red.redact(inst.ErrorMessage))
+		// A creation error pauses new creations. It starts once per VM: on
+		// the next Updates the VM is in the self-deletion set below, which
+		// maps it to deleting without a creation error.
+		g.pauseCreations(now, "instance", inst.ID, "status", inst.Status, "error_slug", red.redact(inst.ErrorSlug))
 	case r.TimedOut:
 		g.logTimeout(ctx, inst)
 	default:
@@ -356,6 +389,11 @@ func (g *InstanceGroup) checkPublicIP(ctx context.Context, id string, p pendingI
 // D-032); the first quota or capacity error stops the remaining creations of
 // this call (D-053). An ambiguous create error counts as not accepted: if
 // the VM exists anyway, a later Update finds it by name and label (D-028).
+//
+// A failed create, unless the caller cancelled the context, pauses new
+// creations for creationPause, and so does a VM that Update finds in a
+// creation error. While creations are paused, no create is sent: this call,
+// and every call until the pause ends, stops with an error that says so.
 func (g *InstanceGroup) Increase(ctx context.Context, n int) (int, error) {
 	if g.client == nil || g.cfg == nil || g.tracker == nil {
 		return 0, errNotInitialized
@@ -366,6 +404,11 @@ func (g *InstanceGroup) Increase(ctx context.Context, n int) (int, error) {
 	for range max(n, 0) {
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, fmt.Errorf("creating instances: %w", err))
+			break
+		}
+		if left := g.tracker.creationPauseLeft(g.clock()); left > 0 {
+			g.logger.Debug("creations are paused, not creating", "left", left)
+			errs = append(errs, creationsPausedError(left))
 			break
 		}
 		name, err := g.cfg.NewInstanceName()
@@ -379,6 +422,9 @@ func (g *InstanceGroup) Increase(ctx context.Context, n int) (int, error) {
 			slug := errorSlug(err)
 			g.logger.Error("creating instance failed", "name", name, "slug", slug, "err", err)
 			errs = append(errs, fmt.Errorf("creating instance %s: %w", name, err))
+			if ctx.Err() == nil {
+				g.pauseCreations(g.clock(), "name", name, "http_status", httpStatus(err), "slug", slug)
+			}
 			if isQuotaOrCapacity(slug) {
 				g.logger.Warn("quota or capacity exhausted, stopping the remaining creations (D-053)",
 					"slug", slug, "requested", n, "created", len(created))
@@ -409,6 +455,30 @@ func (g *InstanceGroup) createRequest(name string) mgcclient.CreateRequest {
 		SecurityGroupIDs:  slices.Clone(g.cfg.SecurityGroupIDs),
 		AssociatePublicIP: g.cfg.AssociatePublicIP,
 	}
+}
+
+// pauseCreations starts, or restarts, the creation pause at now and logs
+// one warning with the failure that started it.
+func (g *InstanceGroup) pauseCreations(now time.Time, reason ...any) {
+	until := g.tracker.pauseCreations(now)
+	g.logger.Warn("a creation failed, pausing new creations; the tenant quota may be exhausted",
+		append(reason, "pause", creationPause, "until", until)...)
+}
+
+// creationsPausedError is the error of an Increase while creations are
+// paused for left more.
+func creationsPausedError(left time.Duration) error {
+	return fmt.Errorf("%w for %s more after a creation failure; the tenant quota may be exhausted",
+		errCreationsPaused, left.Round(time.Second))
+}
+
+// httpStatus returns the HTTP status of an API error, or 0.
+func httpStatus(err error) int {
+	var apiErr *mgcclient.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode
+	}
+	return 0
 }
 
 // errorSlug returns the slug of a synchronous API error, or "" (D-032).

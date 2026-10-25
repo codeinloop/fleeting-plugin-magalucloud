@@ -69,7 +69,7 @@ O plugin lê o bloco `[runners.autoscaler.plugin_config]`. O `Init` valida as ch
 | `associate_public_ip` | bool | não | `false` | Cria um IPv4 público por VM. Deixe `false` quando os workers saem pela internet por um NAT gateway. O plugin sempre envia o valor de forma explícita, porque a API assumiria `true`. |
 | `ssh_key_name` | string | sim | nenhum | Nome de uma chave SSH já cadastrada na conta. O plugin não cadastra chaves. |
 | `user_data_file` | string | não | vazio | Caminho de um arquivo cloud-init no manager. O plugin lê o arquivo e o envia em base64. O tamanho depois de codificado deve ser de no máximo 65000 caracteres, conferido no `Init`. O conteúdo nunca é logado. |
-| `labels` | lista de strings | não | vazio | Labels extras. Cada uma deve ser não vazia, sem espaço, com até 63 caracteres, única, e **não pode começar com o prefixo reservado `fleeting-group-`** (conferido sem distinguir maiúsculas). |
+| `labels` | lista de strings | não | vazio | Labels extras. Cada uma deve usar só letras minúsculas, dígitos e hífens, ter de 1 a 63 caracteres, começar e terminar com letra ou dígito, ser única, e **não pode começar com o prefixo reservado `fleeting-group-`**. A API da Magalu recusa uma VM cujas labels têm outros caracteres, como `=`, `:`, `/`, `.`, `_`, maiúsculas ou letras acentuadas, então o `Init` também recusa. A label do grupo `fleeting-group-<name>` já segue essa regra, porque `name` segue. |
 | `max_size` | int | sim | nenhum | Número máximo de VMs, do ponto de vista do plugin. Vira o `MaxSize` do plugin. Entre 1 e 4294967295. Veja [os dois tetos](#os-dois-tetos). |
 | `creation_timeout` | string | não | `5m` | Tempo que uma VM pode levar para ficar pronta, como duração do Go (por exemplo `90s`, `10m`). Deve ser maior que zero. |
 
@@ -193,14 +193,21 @@ Pontos de atenção:
 
 Crie uma API key usada só por este plugin, com data de expiração e só os produtos de que ele precisa ([boas práticas](https://docs.magalu.cloud/docs/account-management/turia/turia-iam/organization/additional-explanations/api-keys-good-practice), [criar uma chave](https://docs.magalu.cloud/docs/devops-tools/api-keys/how-to/other-products/create-api-key)). A API key vale para o tenant inteiro e não tem permissão por recurso, então o filtro de grupo do plugin é a única barreira entre ela e as outras VMs da conta.
 
-Escopos conhecidos hoje (das definições OpenAPI), e por que o plugin precisa deles:
+Escopos, o rótulo que o console da Magalu mostra para cada um ao criar a chave, e por que o plugin precisa deles:
 
-- `virtual-machine.read` e `virtual-machine.write`: listar, criar e apagar instâncias, e ler tipos de máquina, imagens e logs de boot.
-- `network.read` e `network.write`: listar e apagar IPs públicos vazados. Sem os escopos de Network, a limpeza de IP vazado só registra um aviso e o endereço continua na conta.
+| Escopo | Rótulo no console | Usado para |
+|---|---|---|
+| `virtual-machine.read` | "Permissão para leitura de virtual machines" | Listar e ler instâncias, tipos de máquina, imagens e logs de boot. |
+| `virtual-machine.write` | "Permissão para criação de virtual machines" | Criar e apagar instâncias. |
+| `network.read` | "Permissão para leitura de network" | Listar IPs públicos, para achar os que VMs apagadas deixaram para trás. |
+| `network.write` | "Permissão para criação de network" | Apagar esses IPs públicos vazados. Sem os escopos de Network, a limpeza de IP vazado só registra um aviso e o endereço continua na conta. |
+| `gdb:ssh-pkey-r` | "SSH Public Keys Read" | Conferir no `Init` se `ssh_key_name` existe. |
 
-**TODO (QST-004):** os rótulos exatos que o console da Magalu mostra para esses escopos ainda não estão em fonte pública. Adicione-os aqui depois de conferir o console. Também **não está confirmado** se criar ou apagar uma VM com IP público exige `network.write`.
+**Não está confirmado** se criar ou apagar uma VM com IP público exige `network.write`.
 
-No `Init`, o plugin confere se `ssh_key_name` existe, usando a API global de chaves SSH. Essa checagem é de melhor esforço. Se a API responder 401 ou 403, o plugin registra um aviso e segue. Uma chave não encontrada faz o `Init` falhar. O escopo que essa API exige ainda não é conhecido (QST-013).
+No `Init`, o plugin confere se `ssh_key_name` existe, usando a API global de chaves SSH. Essa checagem é de melhor esforço. Se a API responder 401 ou 403, por exemplo porque a chave não tem `gdb:ssh-pkey-r`, o plugin registra um aviso e segue. Uma chave não encontrada faz o `Init` falhar.
+
+Use o valor que o console mostra como **API Key**. O par de chaves também tem um segredo: colar o segredo no lugar dá um 403 idêntico ao de um escopo faltando.
 
 Exporte a chave no manager em vez de escrevê-la no `config.toml`:
 
@@ -223,7 +230,8 @@ export MGC_API_KEY=<api-key>
 - O ID da instância é o UUID da VM, não o nome.
 - Uma VM desligada, em erro ou suspensa é reportada como `running`, e o `Heartbeat` falha para ela. O runner então a substitui, e o plugin a apaga. Isso depende da feature flag acima.
 - Uma VM que não fica pronta dentro de `creation_timeout`, ou que falha na criação, é apagada pelo plugin (veja os dois casos abaixo). O plugin nunca reporta o estado de timeout.
-- Se um erro de quota ou de capacidade interromper um `Increase`, o plugin não tenta as VMs restantes daquela chamada. Ele devolve quantas foram aceitas, e o runner pede de novo no ciclo seguinte.
+- **Depois de uma criação que falha, novas criações pausam por 1 minuto.** Uma criação que a API recusa, ou uma VM que o `Update` encontra num erro de criação, inicia a pausa, e cada nova falha a reinicia. Enquanto ela dura, o `Increase` não cria nada e devolve um erro com o tempo que falta; o runner pede de novo no ciclo seguinte. A pausa é fixa e não é configurável. Ela existe porque a Magalu informa uma quota esgotada do tenant como um erro genérico de criação, não como erro de quota: a criação é aceita e, segundos depois, a VM está em `creating_error` com slug `create_instance.error`. Sem a pausa, o plugin criaria, falharia e apagaria uma VM a cada pedido do runner. O limite em si depende do tenant.
+- Um slug de quota ou de capacidade também interrompe o resto daquele `Increase`. Ele devolve quantas VMs foram aceitas.
 - `Decrease` apaga só VMs que pertencem ao grupo, e uma VM que já não existe conta como sucesso.
 - `Decrease` também libera o IPv4 público. Depois, o plugin confere de novo se o endereço sumiu. Se ele ainda existir, o plugin tenta apagá-lo de novo, mas só quando o endereço bate com o registrado, não está associado a nenhuma porta e foi criado até 10 minutos (antes ou depois) do horário de criação da VM. Caso contrário, deixa o endereço em paz: loga `public IP of deleted instance is now attached elsewhere, leaving it` em `info` quando o endereço está associado a uma porta, e `unattached public IP of deleted instance has no comparable created_at, leaving it` ou `unattached public IP with the address of a deleted instance was created at another time, leaving it` em `warn`. A lista de endereços pendentes fica em memória e se perde se o manager reiniciar.
 - **Uma VM que o próprio plugin apagou** (erro de criação ou timeout de criação) é reportada como `deleting` até sumir. Se esse delete travar, por exemplo em `deleting_error`, o plugin reemite o delete no máximo uma vez a cada 60 segundos.
@@ -253,8 +261,8 @@ journalctl -u gitlab-runner --no-pager | grep -E 'leaked public IP|public IP of 
 
 ## Limitações conhecidas
 
-- **Sem snapshot como origem por enquanto.** `snapshot_id` é rejeitado. Um snapshot restaurado não recebe labels, então a VM ficaria sem a marca que impede o plugin de mexer em outras VMs. Use `image`.
-- **Imagem customizada não confirmada.** O `Init` aceita o nome de uma imagem customizada, mas ainda não está confirmado se a API resolve imagem customizada por `image.name` na criação (QST-012, a testar na API real). Se a criação falhar com imagem customizada, use uma imagem pública e instale o Docker por `user_data_file`.
+- **Sem snapshot como origem.** `snapshot_id` é rejeitado. Uma VM restaurada de um snapshot não herda as labels da VM de onde o snapshot veio, e o pedido de restauração não aceita labels, então a VM ficaria sem a marca que impede o plugin de mexer em outras VMs. Use `image`.
+- **Imagem customizada não confirmada.** O `Init` aceita o nome de uma imagem customizada, mas ainda não está confirmado se a API resolve imagem customizada por `image.name` na criação (a testar na API real). Se a criação falhar com imagem customizada, use uma imagem pública e instale o Docker por `user_data_file`.
 - **Sem Windows.** Os workers são Linux por SSH apenas. WinRM não é suportado.
 - **Sem suspend nem resume.** O plugin não os suporta, e nunca usa o `suspend` da Magalu.
 - **Uma região por configuração de runner.** Para usar as duas regiões, configure dois runners com valores de `name` diferentes.
@@ -264,7 +272,7 @@ journalctl -u gitlab-runner --no-pager | grep -E 'leaked public IP|public IP of 
   - Num tenant com mais de 1000 VMs, uma VM apagada e outra criada entre duas páginas da listagem podem passar despercebidas. A API não tem cursor para evitar isso.
   - Se uma mensagem de erro de criação ecoar menos de 10 bytes seguidos do seu `user_data`, o trecho não é redigido. Erros de criação nunca carregam o corpo cru da resposta, só o status, o `slug` e uma mensagem limpa.
 - **Uma VM que falha e some antes do primeiro `Update`** não pode ser observada pelo plugin.
-- A Magalu não publica limite de taxa da API. O plugin limita as próprias leituras a 5 requisições por segundo, com rajada de 10.
+- A Magalu não publica limite de taxa da API. Uma medição não recebeu nenhum 429 até cerca de 157 requisições por segundo durante 30 segundos, e a API não enviou headers de limite de taxa. Mesmo assim, o plugin limita as próprias leituras a 5 requisições por segundo, com rajada de 10.
 
 ## Troubleshooting
 
@@ -275,13 +283,16 @@ Os logs do plugin passam pelo log do runner. Use o nome do grupo para filtrá-lo
 | `invalid plugin_config: ...` na inicialização | Uma ou mais chaves são inválidas. Todos os problemas vêm juntos. Corrija todos e reinicie. |
 | `snapshot_id is not supported in this version, use image` | Remova `snapshot_id` e defina `image`. |
 | `name "..." must match ...` | Use letras minúsculas, dígitos e hífens, de 1 a 48 caracteres, começando e terminando com letra ou dígito. |
+| `labels[N] "..." must have only lowercase letters, digits and hyphens, and start and end with a letter or digit` | A API da Magalu recusaria toda VM com essa label. Escreva-a com letras minúsculas, dígitos e hífens, por exemplo `env-prod` em vez de `env=prod`. |
+| `validating api_key: ... status 403` | Falta à chave o escopo `virtual-machine.read`, ou o valor não é a API key: o segredo do par de chaves dá o mesmo 403. Copie o valor mostrado como **API Key**. |
 | `api_key is required: set it in plugin_config or in MGC_API_KEY` | Defina a variável de ambiente no manager, ou a chave da configuração. |
 | `connector_config username is required` | Defina `username` em `[runners.autoscaler.connector_config]`. |
 | `connector_config protocol "..." is not supported, only "ssh"` | Use `protocol = "ssh"` ou deixe vazio. |
 | `machine_type "..." not found in region ...` ou `image "..." not found in region ...` | Confira o nome e a `region`. |
 | `ssh_key_name "..." not found in the account` | Cadastre a chave no console da Magalu antes. |
 | aviso `could not verify ssh_key_name, the API key lacks access to the SSH key API; continuing` | A checagem da chave recebeu 401 ou 403 e foi pulada. O grupo sobe mesmo assim. Veja [API key](#api-key). |
-| `creating instance failed` com `slug=create_error_quota_vcpu` (ou outro slug de quota ou capacidade), seguido de `quota or capacity exhausted, stopping the remaining creations` | A Magalu recusou criar uma VM. O log traz o `slug` da API. Aumente a quota, escolha outro tipo de máquina ou zona, ou reduza `max_size`. Veja [quota](https://docs.magalu.cloud/docs/computing/virtual-machine/troubleshooting/quota) e [capacidade](https://docs.magalu.cloud/docs/computing/virtual-machine/troubleshooting/capacity). O plugin interrompe o resto daquele `Increase`, e `increase done` mostra `requested` contra `created`. O runner tenta de novo no ciclo seguinte. Uma VM que falha depois de aceita loga `instance creation failed, deleting it` com `error_slug` e `error_message`. |
+| aviso `a creation failed, pausing new creations; the tenant quota may be exhausted`, e depois o `Increase` devolve `creations are paused for ... after a creation failure` | Uma criação falhou, ou uma VM falhou depois de aceita. O aviso traz a VM, seu status e `error_slug`, ou o status HTTP e o slug. Na Magalu, uma quota esgotada do tenant aparece assim: uma VM em `creating_error` com `error_slug=create_instance.error`. O plugin apagou a VM que falhou e não cria nada por 1 minuto. Se repetir, confira no console a quota de VMs do tenant, libere VMs ou reduza `max_size`. |
+| `creating instance failed` com `slug=create_error_quota_vcpu` (ou outro slug de quota ou capacidade), seguido de `quota or capacity exhausted, stopping the remaining creations` | A Magalu recusou criar uma VM. O log traz o `slug` da API. Aumente a quota, escolha outro tipo de máquina ou zona, ou reduza `max_size`. Veja [quota](https://docs.magalu.cloud/docs/computing/virtual-machine/troubleshooting/quota) e [capacidade](https://docs.magalu.cloud/docs/computing/virtual-machine/troubleshooting/capacity). O plugin interrompe o resto daquele `Increase`, e `increase done` mostra `requested` contra `created`. Novas criações então pausam por 1 minuto, e o runner tenta de novo depois disso. Uma VM que falha depois de aceita loga `instance creation failed, deleting it` com `error_slug` e `error_message`. |
 | `instance did not become ready within creation_timeout, deleting it` | Depois de `creation_timeout`, o plugin loga esta linha com `init_logs`, as últimas linhas (no máximo 50) do log de boot da VM, e então a apaga. Linhas que pareçam a sua API key ou o `user_data` aparecem como `[REDACTED]`. Veja a saída do cloud-init para achar a causa ([documentação do log de boot](https://docs.magalu.cloud/docs/computing/virtual-machine/how-to/manage-instances/init-logs)). Enquanto apaga a VM, o plugin a reporta como `deleting`, nunca `timeout`. Se o log de boot não puder ser lido, `could not read the boot log of a timed out instance` é logado antes. |
 | aviso `instance has no created_at, creation_timeout cannot apply` | A VM é mantida como em criação e não é apagada, porque o plugin precisa de evidência positiva antes de apagar. Isso não deveria ocorrer com a API real. Reporte se ocorrer. |
 | aviso `instance has an unknown state or status literal, reporting it running` | A API devolveu um `state` ou `status` que o plugin não conhece (os dois estão na linha). A VM é tratada como `running` e o `Heartbeat` falha para ela. Reporte o valor. |
