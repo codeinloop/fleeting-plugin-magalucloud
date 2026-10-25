@@ -1,0 +1,274 @@
+//go:build integration
+
+package magalucloud
+
+import (
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode"
+
+	"github.com/hashicorp/go-hclog"
+)
+
+// Two outputs per run:
+//   - the raw log, ~/.m2t/logs/<session>/<test>.log: plugin hclog at Trace,
+//     SDK logs, every HTTP exchange with its error bodies. It holds tenant IDs
+//     and addresses and never leaves the machine. Only the API key is
+//     redacted from it.
+//   - the test output: a summary that goes through m2Sanitize, made of
+//     literals, durations, counts, HTTP status codes and header names. It is
+//     what may be shared.
+
+// m2UUIDRE matches a UUID, the shape of every Magalu resource ID.
+var m2UUIDRE = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+
+// m2SanitizeRules replace what must not reach the test output. Order
+// matters: the narrower shapes go first.
+var m2SanitizeRules = []struct {
+	re   *regexp.Regexp
+	repl string
+}{
+	{regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----`), "<private-key>"},
+	{regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}`), "<email>"},
+	{m2UUIDRE, "<uuid>"},
+	{regexp.MustCompile(`(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b`), "<mac>"},
+	{regexp.MustCompile(`(?i)\b(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}\b`), "<ipv6>"},
+	{regexp.MustCompile(`(?i)(?:\b[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*\b)?`), "<ipv6>"},
+	{regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`), "<ipv4>"},
+}
+
+// m2TokenRE finds long runs that may be key material (API keys, base64,
+// hashes). A run is replaced only when it mixes letters and digits, so long
+// literals such as error slugs survive.
+var m2TokenRE = regexp.MustCompile(`[A-Za-z0-9+/_=]{32,}`)
+
+// m2Sanitize removes from s the API key in MGC_API_KEY and everything shaped
+// like a UUID, an IP or MAC address, an email, a private key or a token.
+func m2Sanitize(s string) string {
+	return m2SanitizeWith(s, os.Getenv(APIKeyEnv))
+}
+
+// m2SanitizeWith is m2Sanitize with explicit secrets, for tests.
+func m2SanitizeWith(s string, secrets ...string) string {
+	for _, sec := range secrets {
+		if strings.TrimSpace(sec) != "" {
+			s = strings.ReplaceAll(s, sec, "<redacted>")
+		}
+	}
+	for _, r := range m2SanitizeRules {
+		s = r.re.ReplaceAllString(s, r.repl)
+	}
+	return m2TokenRE.ReplaceAllStringFunc(s, func(tok string) string {
+		if strings.ContainsFunc(tok, unicode.IsDigit) && strings.ContainsFunc(tok, unicode.IsLetter) {
+			return "<token>"
+		}
+		return tok
+	})
+}
+
+// m2Logf logs a sanitized line to the test output.
+func m2Logf(t testing.TB, format string, args ...any) {
+	t.Helper()
+	t.Log(m2Sanitize(fmt.Sprintf(format, args...)))
+}
+
+// m2Errorf reports a sanitized error.
+func m2Errorf(t testing.TB, format string, args ...any) {
+	t.Helper()
+	t.Error(m2Sanitize(fmt.Sprintf(format, args...)))
+}
+
+// m2Fatalf reports a sanitized error and stops the test.
+func m2Fatalf(t testing.TB, format string, args ...any) {
+	t.Helper()
+	t.Fatal(m2Sanitize(fmt.Sprintf(format, args...)))
+}
+
+// m2Stderrf writes a sanitized line to stderr. The watchdog uses it: it runs
+// in its own goroutine, possibly after the test returned, where t.Log
+// panics.
+func m2Stderrf(format string, args ...any) {
+	_, _ = fmt.Fprintln(os.Stderr, "m2: "+m2Sanitize(fmt.Sprintf(format, args...)))
+}
+
+// m2RawWriter serializes writes to the raw log and redacts the API key from
+// them. The key is held in a closure so that printing the writer cannot show
+// it.
+type m2RawWriter struct {
+	mu     sync.Mutex
+	w      io.Writer
+	secret func() string
+}
+
+func (r *m2RawWriter) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := p
+	if sec := r.secret(); strings.TrimSpace(sec) != "" && strings.Contains(string(p), sec) {
+		out = []byte(strings.ReplaceAll(string(p), sec, "[REDACTED]"))
+	}
+	if _, err := r.w.Write(out); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// m2RawLog is the raw log of one test.
+type m2RawLog struct {
+	// Logger writes hclog at Trace to the raw log.
+	Logger hclog.Logger
+	// Slog writes slog at Debug to the raw log, for the SDK.
+	Slog *slog.Logger
+	// Name is the file name, for the summary.
+	Name string
+}
+
+// m2OpenRawLog opens ~/.m2t/logs/<session>/<test>.log, closed at the end of
+// the test.
+func m2OpenRawLog(t *testing.T, cfg m2Config) *m2RawLog {
+	t.Helper()
+	if err := os.MkdirAll(cfg.LogDir(), 0o700); err != nil {
+		t.Fatalf("creating log directory: %v", err)
+	}
+	name := strings.Map(func(r rune) rune {
+		if r == '-' || r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return r
+		}
+		return '_'
+	}, t.Name()) + ".log"
+	f, err := os.OpenFile(filepath.Join(cfg.LogDir(), name), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("opening raw log: %v", err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+
+	w := &m2RawWriter{w: f, secret: func() string { return os.Getenv(APIKeyEnv) }}
+	return &m2RawLog{
+		Logger: hclog.New(&hclog.LoggerOptions{Name: "m2", Output: w, Level: hclog.Trace}),
+		Slog:   slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		Name:   name,
+	}
+}
+
+// m2Summary collects the sanitized lines printed at the end of a test.
+type m2Summary struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+// Addf adds a sanitized line.
+func (s *m2Summary) Addf(format string, args ...any) {
+	line := m2Sanitize(fmt.Sprintf(format, args...))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lines = append(s.lines, line)
+}
+
+// Lines returns a copy of the lines.
+func (s *m2Summary) Lines() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.lines)
+}
+
+// m2HTTPStats counts the HTTP exchanges of the helper client by method, path
+// template and status, and collects the response header names. Header
+// values, bodies and IDs never get here.
+type m2HTTPStats struct {
+	mu       sync.Mutex
+	statuses map[string]map[int]int
+	slowest  map[string]time.Duration
+	failures map[string]int
+	headers  map[string]struct{}
+}
+
+func newM2HTTPStats() *m2HTTPStats {
+	return &m2HTTPStats{
+		statuses: map[string]map[int]int{},
+		slowest:  map[string]time.Duration{},
+		failures: map[string]int{},
+		headers:  map[string]struct{}{},
+	}
+}
+
+func (s *m2HTTPStats) record(key string, status int, elapsed time.Duration, headerNames []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.statuses[key] == nil {
+		s.statuses[key] = map[int]int{}
+	}
+	s.statuses[key][status]++
+	s.slowest[key] = max(s.slowest[key], elapsed)
+	for _, h := range headerNames {
+		s.headers[h] = struct{}{}
+	}
+}
+
+func (s *m2HTTPStats) transportFailure(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failures[key]++
+}
+
+// Lines renders the counts, one line per method and path template.
+func (s *m2HTTPStats) Lines() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	keys := slices.Sorted(maps.Keys(s.statuses))
+	for k := range s.failures {
+		if _, ok := s.statuses[k]; !ok {
+			keys = append(keys, k)
+		}
+	}
+	lines := make([]string, 0, len(keys)+1)
+	for _, k := range keys {
+		var parts []string
+		for _, code := range slices.Sorted(maps.Keys(s.statuses[k])) {
+			parts = append(parts, fmt.Sprintf("%d x%d", code, s.statuses[k][code]))
+		}
+		if n := s.failures[k]; n > 0 {
+			parts = append(parts, fmt.Sprintf("no answer x%d", n))
+		}
+		lines = append(lines, fmt.Sprintf("http %s: %s (slowest %s)", k, strings.Join(parts, ", "),
+			s.slowest[k].Round(time.Millisecond)))
+	}
+	if len(s.headers) > 0 {
+		lines = append(lines, "response header names: "+strings.Join(slices.Sorted(maps.Keys(s.headers)), ", "))
+	}
+	return lines
+}
+
+// m2PathTemplate turns a request path into a template without IDs:
+// /br-se1/compute/v1/instances/<uuid> becomes .../instances/{id}.
+func m2PathTemplate(path string) string {
+	segs := strings.Split(path, "/")
+	for i, seg := range segs {
+		if m2UUIDRE.MatchString(seg) {
+			segs[i] = "{id}"
+		}
+	}
+	return strings.Join(segs, "/")
+}
+
+// m2PrintSummary prints the summary and the HTTP counts, sanitized again in
+// case a caller bypassed Addf.
+func m2PrintSummary(t *testing.T, raw *m2RawLog, sum *m2Summary, stats *m2HTTPStats) {
+	t.Helper()
+	t.Log("M2 summary (sanitized; details in ~/.m2t/logs/<session>/" + raw.Name + "):")
+	for _, line := range sum.Lines() {
+		t.Log("  " + m2Sanitize(line))
+	}
+	for _, line := range stats.Lines() {
+		t.Log("  " + m2Sanitize(line))
+	}
+}
