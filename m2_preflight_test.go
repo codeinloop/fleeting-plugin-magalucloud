@@ -4,7 +4,6 @@ package magalucloud
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -48,7 +47,7 @@ func TestM2_T00_Preflight(t *testing.T) {
 	for _, region := range []string{RegionBRSE1, RegionBRNE1} {
 		c, err := m2NewClient(os.Getenv(APIKeyEnv), region, env.raw, env.stats)
 		if err != nil {
-			t.Fatal(err)
+			m2Fatalf(t, "%v", err)
 		}
 		start := time.Now()
 		err = c.CheckCredentials(ctx)
@@ -165,11 +164,11 @@ func m2PreflightPluginInit(t *testing.T, env *m2Env) {
 		pc["region"] = region
 		data, err := json.Marshal(pc)
 		if err != nil {
-			t.Fatal(err)
+			m2Fatalf(t, "%v", err)
 		}
 		g := &InstanceGroup{}
 		if err := json.Unmarshal(data, g); err != nil {
-			t.Fatalf("decoding the plugin config: %v", err)
+			m2Fatalf(t, "decoding the plugin config: %v", err)
 		}
 
 		start := time.Now()
@@ -190,20 +189,46 @@ func m2PreflightPluginInit(t *testing.T, env *m2Env) {
 	}
 }
 
-// m2PluginError renders a plugin error for the test output. An API error
+// m2PluginError renders a plugin error for the test output. Every API error
+// in it, including each one of an errors.Join such as Increase returns,
 // keeps only its status and slug: its message is copied from the response
 // body and may name the tenant, which no pattern can catch. The full error
 // is in the raw log.
 func m2PluginError(err error) string {
-	var apiErr *mgcclient.APIError
-	if !errors.As(err, &apiErr) {
-		return err.Error()
+	msg := err.Error()
+	for _, apiErr := range m2APIErrors(err) {
+		reduced := fmt.Sprintf("magalu api: status %d", apiErr.StatusCode)
+		if apiErr.Slug != "" {
+			reduced += fmt.Sprintf(", slug %q", apiErr.Slug)
+		}
+		msg = strings.ReplaceAll(msg, apiErr.Error(), reduced)
+		if apiErr.Message != "" {
+			// Whatever wrapping renders the message differently.
+			msg = strings.ReplaceAll(msg, apiErr.Message, "[message dropped]")
+		}
 	}
-	reduced := fmt.Sprintf("magalu api: status %d", apiErr.StatusCode)
-	if apiErr.Slug != "" {
-		reduced += fmt.Sprintf(", slug %q", apiErr.Slug)
+	return msg
+}
+
+// m2APIErrors returns every *mgcclient.APIError in the tree of err, through
+// both single and joined wrapping.
+func m2APIErrors(err error) []*mgcclient.APIError {
+	if err == nil {
+		return nil
 	}
-	return strings.Replace(err.Error(), apiErr.Error(), reduced, 1)
+	var out []*mgcclient.APIError
+	if apiErr, ok := err.(*mgcclient.APIError); ok { //nolint:errorlint // Walks the tree node by node.
+		out = append(out, apiErr)
+	}
+	switch w := err.(type) { //nolint:errorlint // Walks the tree node by node.
+	case interface{ Unwrap() []error }:
+		for _, e := range w.Unwrap() {
+			out = append(out, m2APIErrors(e)...)
+		}
+	case interface{ Unwrap() error }:
+		out = append(out, m2APIErrors(w.Unwrap())...)
+	}
+	return out
 }
 
 // m2PreflightLeftovers counts what an earlier session left. Only counts are
@@ -212,7 +237,7 @@ func m2PreflightLeftovers(t *testing.T, env *m2Env) {
 	t.Helper()
 	idx, err := m2ReadLedgers(env.cfg.Dir)
 	if err != nil {
-		t.Fatal(err)
+		m2Fatalf(t, "%v", err)
 	}
 	inv := m2TakeInventory(t.Context(), env.client, idx, "")
 	for _, err := range inv.Errs {
@@ -239,6 +264,9 @@ func m2PreflightLeftovers(t *testing.T, env *m2Env) {
 			typ, inv.Totals[typ], candidates, selected, live)
 	}
 	env.sum.Addf("ledger: %d files, %d unreadable lines, %d creates without an ID", idx.Files, idx.BadLines, idx.OpenIntents())
+	for _, name := range idx.OpenIntentList() {
+		env.sum.Addf("create without an ID, check the console: %s", name)
+	}
 	if leftovers > 0 {
 		m2Errorf(t, "%d M2 resources from an earlier session: run TestM2_Cleanup (M2_CLEANUP_APPLY=yes) before going on", leftovers)
 	}

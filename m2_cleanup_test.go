@@ -4,11 +4,13 @@ package magalucloud
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -305,7 +307,12 @@ type m2CleanupReport struct {
 	Ledgers     int
 	BadLines    int
 	OpenIntents int
-	Errs        []error
+	// OpenIntentNames are the open intents as "type name".
+	OpenIntentNames []string
+	// Rechecks is the number of inventories taken after the first deletion
+	// pass, while VMs asked of the plugin might still appear.
+	Rechecks int
+	Errs     []error
 }
 
 func (r *m2CleanupReport) count(typ string) *m2CleanupCounts {
@@ -333,18 +340,53 @@ func (r *m2CleanupReport) Lines() []string {
 	if r.Scoped {
 		scope = "this session"
 	}
-	lines := make([]string, 0, 1+len(m2Types)+len(r.Errs))
-	lines = append(lines, fmt.Sprintf("cleanup mode %s, scope %s: %d ledgers, %d unreadable lines, %d creates without an ID",
-		mode, scope, r.Ledgers, r.BadLines, r.OpenIntents))
+	lines := make([]string, 0, 1+len(m2Types)+len(r.OpenIntentNames)+len(r.Errs))
+	lines = append(lines, fmt.Sprintf("cleanup mode %s, scope %s: %d ledgers, %d unreadable lines, %d creates without an ID, %d rechecks",
+		mode, scope, r.Ledgers, r.BadLines, r.OpenIntents, r.Rechecks))
 	for _, typ := range m2Types {
 		c := r.count(typ)
 		lines = append(lines, fmt.Sprintf("%s: selected %d, deleted %d, failed %d, deleting %d, left %d, m2t- named but not selectable %d",
 			typ, c.Selected, c.Deleted, c.Failed, c.Deleting, c.Left, c.Unselected))
 	}
+	for _, name := range r.OpenIntentNames {
+		lines = append(lines, "create without an ID, check the console: "+name)
+	}
 	for _, err := range r.Errs {
-		lines = append(lines, "error: "+err.Error())
+		lines = append(lines, "error: "+m2PluginError(err))
 	}
 	return lines
+}
+
+// m2RecheckEvery and m2RecheckFor pace the inventories a session's cleanup
+// takes after its first pass, while a VM the plugin created may still be
+// missing from the listing. Unit tests shorten them.
+var (
+	m2RecheckEvery = 30 * time.Second
+	m2RecheckFor   = 3 * time.Minute
+)
+
+// m2CleanupScope reads the ledgers of a run and names its group label.
+type m2CleanupScope struct {
+	read       func() (*m2LedgerIndex, error)
+	groupLabel string
+}
+
+// m2ScopeOf returns where a run looks: every ledger of dir, or one session's
+// ledger plus the lines this process could not write.
+func m2ScopeOf(dir string, l *m2Ledger, session string) m2CleanupScope {
+	if session == "" {
+		return m2CleanupScope{read: func() (*m2LedgerIndex, error) { return m2ReadLedgers(dir) }}
+	}
+	return m2CleanupScope{
+		read: func() (*m2LedgerIndex, error) {
+			idx, err := m2ReadLedgerFiles(filepath.Join(dir, "ledger-"+session+".jsonl"))
+			if err == nil {
+				idx.Add(l.Unrecorded()...)
+			}
+			return idx, err
+		},
+		groupLabel: m2SessionGroupLabel(session),
+	}
 }
 
 // m2RunCleanup runs the cleaner: VMs (deleted with delete_public_ip=true)
@@ -356,6 +398,11 @@ func (r *m2CleanupReport) Lines() []string {
 // read, so a run also finds what an earlier session left. l receives the
 // address and deletion lines; a dry run writes nothing. logf receives
 // progress lines and must sanitize them.
+//
+// When a session asked the plugin for VMs, a VM may be missing from the
+// listing for a while after its create was accepted. A session's run then
+// takes the inventory again every m2RecheckEvery, for up to m2RecheckFor,
+// deleting what appears, until two passes in a row find nothing.
 func m2RunCleanup(ctx context.Context, c *m2Client, l *m2Ledger, dir string, opts m2CleanupOptions, logf func(string, ...any)) *m2CleanupReport {
 	rep := &m2CleanupReport{Apply: opts.Apply, Scoped: opts.Session != "", Counts: map[string]*m2CleanupCounts{}}
 	if opts.VMWait <= 0 {
@@ -364,23 +411,15 @@ func m2RunCleanup(ctx context.Context, c *m2Client, l *m2Ledger, dir string, opt
 	if opts.Poll <= 0 {
 		opts.Poll = m2DefaultPoll
 	}
-	readLedgers := func() (*m2LedgerIndex, error) { return m2ReadLedgers(dir) }
-	groupLabel := ""
-	if opts.Session != "" {
-		readLedgers = func() (*m2LedgerIndex, error) {
-			return m2ReadLedgerFiles(filepath.Join(dir, "ledger-"+opts.Session+".jsonl"))
-		}
-		groupLabel = m2SessionGroupLabel(opts.Session)
-	}
+	scope := m2ScopeOf(dir, l, opts.Session)
 
-	idx, err := readLedgers()
+	idx, err := scope.read()
 	if err != nil {
 		rep.Errs = append(rep.Errs, err)
 		return rep
 	}
-	inv := m2TakeInventory(ctx, c, idx, groupLabel)
+	inv := m2TakeInventory(ctx, c, idx, scope.groupLabel)
 	rep.Errs = append(rep.Errs, inv.Errs...)
-	rep.count(m2TypeVM).Selected = len(inv.Selected(m2TypeVM))
 
 	if !opts.Apply {
 		for _, r := range inv.Resources {
@@ -388,43 +427,47 @@ func m2RunCleanup(ctx context.Context, c *m2Client, l *m2Ledger, dir string, opt
 				logf("would delete %s %s %s (%s)", r.Type, r.Name, r.ID, r.Reason)
 			}
 		}
-		for _, typ := range m2Types[1:] {
+		for _, typ := range m2Types {
 			rep.count(typ).Selected = len(inv.Selected(typ))
 		}
 		m2TallyLeft(rep, idx, inv)
 		return rep
 	}
 
-	m2CleanVMs(ctx, c, l, inv, opts, rep, logf)
+	attempted := m2CleanPass(ctx, c, l, scope, inv, opts, rep, logf)
 
-	// Look again: the VMs are gone, which detaches their public IPs, and
-	// those IPs are now in the ledger.
-	if idx, err = readLedgers(); err != nil {
-		rep.Errs = append(rep.Errs, err)
-		return rep
-	}
-	inv = m2TakeInventory(ctx, c, idx, groupLabel)
-	rep.Errs = append(rep.Errs, inv.Errs...)
-	var attempted []m2Resource
-	for _, typ := range m2Types[1:] {
-		selected := inv.Selected(typ)
-		rep.count(typ).Selected = len(selected)
-		for _, r := range selected {
-			logf("deleting %s %s %s (%s)", r.Type, r.Name, r.ID, r.Reason)
-			if err := m2Delete(ctx, c, r); err != nil && !m2IsNotFound(err) {
-				rep.count(typ).Failed++
+	if opts.Session != "" && idx.PluginCreates > 0 {
+		deadline, quiet := time.Now().Add(m2RecheckFor), 0
+		for quiet < 2 && time.Now().Before(deadline) && ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+				continue
+			case <-time.After(m2RecheckEvery):
+			}
+			rep.Rechecks++
+			if idx, err = scope.read(); err != nil {
 				rep.Errs = append(rep.Errs, err)
+				break
+			}
+			again := m2TakeInventory(ctx, c, idx, scope.groupLabel)
+			if len(again.Errs) > 0 || !again.HasLive() {
+				// A failed listing proves nothing: it does not count as quiet.
+				if len(again.Errs) == 0 {
+					quiet++
+				}
 				continue
 			}
-			attempted = append(attempted, r)
+			quiet = 0
+			logf("recheck %d found resources of this session, deleting them", rep.Rechecks)
+			attempted = append(attempted, m2CleanPass(ctx, c, l, scope, again, opts, rep, logf)...)
 		}
 	}
 
-	if idx, err = readLedgers(); err != nil {
+	if idx, err = scope.read(); err != nil {
 		rep.Errs = append(rep.Errs, err)
 		return rep
 	}
-	final := m2TakeInventory(ctx, c, idx, groupLabel)
+	final := m2TakeInventory(ctx, c, idx, scope.groupLabel)
 	rep.Errs = append(rep.Errs, final.Errs...)
 	m2TallyLeft(rep, idx, final)
 
@@ -442,10 +485,51 @@ func m2RunCleanup(ctx context.Context, c *m2Client, l *m2Ledger, dir string, opt
 	return rep
 }
 
+// m2CleanPass deletes what inv selects: the VMs first, waiting until each is
+// gone, then, from a fresh inventory (the VMs' public IPs are detached and
+// in the ledger by then), the public IPs, snapshots, custom images and
+// security groups. It returns the non-VM resources whose delete was
+// accepted, for confirmation.
+func m2CleanPass(ctx context.Context, c *m2Client, l *m2Ledger, scope m2CleanupScope, inv *m2Inventory,
+	opts m2CleanupOptions, rep *m2CleanupReport, logf func(string, ...any)) []m2Resource {
+	rep.count(m2TypeVM).Selected += len(inv.Selected(m2TypeVM))
+	m2CleanVMs(ctx, c, l, inv, opts, rep, logf)
+
+	idx, err := scope.read()
+	if err != nil {
+		rep.Errs = append(rep.Errs, err)
+		return nil
+	}
+	inv = m2TakeInventory(ctx, c, idx, scope.groupLabel)
+	rep.Errs = append(rep.Errs, inv.Errs...)
+	var attempted []m2Resource
+	for _, typ := range m2Types[1:] {
+		selected := inv.Selected(typ)
+		rep.count(typ).Selected += len(selected)
+		for _, r := range selected {
+			logf("deleting %s %s %s (%s)", r.Type, r.Name, r.ID, r.Reason)
+			if err := m2Delete(ctx, c, r); err != nil && !m2IsNotFound(err) {
+				rep.count(typ).Failed++
+				rep.Errs = append(rep.Errs, err)
+				continue
+			}
+			attempted = append(attempted, r)
+		}
+	}
+	return attempted
+}
+
+// HasLive reports whether inv selects a resource that is not already on its
+// way out.
+func (inv *m2Inventory) HasLive() bool {
+	return slices.ContainsFunc(inv.Resources, func(r m2Resource) bool { return r.Selected && !r.Deleting() })
+}
+
 // m2TallyLeft counts what inv still holds: selected resources left or on
 // their way out, and m2t- resources the rules do not allow to touch.
 func m2TallyLeft(rep *m2CleanupReport, idx *m2LedgerIndex, inv *m2Inventory) {
 	rep.Ledgers, rep.BadLines, rep.OpenIntents = idx.Files, idx.BadLines, idx.OpenIntents()
+	rep.OpenIntentNames = idx.OpenIntentList()
 	for _, r := range inv.Resources {
 		c := rep.count(r.Type)
 		switch {
@@ -554,32 +638,105 @@ func m2WatchdogDelay(now, deadline time.Time, hasDeadline bool) (time.Duration, 
 // for sanitized progress lines.
 type m2CleanupRunner func(ctx context.Context, vmWait time.Duration, logf func(string, ...any)) *m2CleanupReport
 
+// m2Halt is raised by the watchdog: from then on no create may start. The
+// ledger refuses new intents, so no helper create starts, and the contexts
+// from Bind are cancelled, so the plugin's Increase stops before its next
+// create.
+type m2Halt struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func newM2Halt() *m2Halt {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &m2Halt{ctx: ctx, cancel: cancel}
+}
+
+// Raise stops new creates for good.
+func (h *m2Halt) Raise() {
+	if h != nil {
+		h.cancel()
+	}
+}
+
+// Raised reports whether Raise was called. A nil halt never is.
+func (h *m2Halt) Raised() bool {
+	return h != nil && h.ctx.Err() != nil
+}
+
+// Bind returns a context cancelled with parent or when the halt is raised.
+// A halt raised before the call cancels it before Bind returns: AfterFunc
+// alone would cancel it from another goroutine, a moment too late to stop
+// a create that starts right away.
+func (h *m2Halt) Bind(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	if h == nil {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(h.ctx, cancel)
+	if h.Raised() {
+		cancel()
+	}
+	return ctx, func() { stop(); cancel() }
+}
+
+// m2Armable checks that a session cleanup may be armed: the cleanup deletes
+// without asking, so its scope must be a session that this run claimed (see
+// m2ClaimSession), never a shared or empty one.
+func m2Armable(env *m2Env) error {
+	switch {
+	case env.cfg.Session == "":
+		return errors.New("refusing to arm a cleanup without a session")
+	case !env.claimed:
+		return fmt.Errorf("refusing to arm the cleanup of session %s: this run did not claim it", env.cfg.Session)
+	}
+	return nil
+}
+
 // m2ArmCleanup makes the cleaner run when a test that creates resources
 // ends, through t.Cleanup, and also before the go test -timeout deadline,
 // through a watchdog: on timeout the test binary panics and exits without
-// running t.Cleanup.
+// running t.Cleanup. When the watchdog fires, it first raises the halt, so
+// that nothing is created after it, and the test fails.
 //
 // This cleanup always deletes, whatever M2_CLEANUP_APPLY says, and only
-// within the test's session: the resources its ledger records and the VMs
-// carrying its group label. Another session's resources are never touched.
-//
-//nolint:unused // Called by the M2 tests that create resources, which come in later items.
+// within the test's session, which the run must have claimed: the resources
+// its ledger records and the VMs carrying its group label. Another
+// session's resources are never touched.
 func m2ArmCleanup(t *testing.T, env *m2Env) {
 	t.Helper()
+	if err := m2Armable(env); err != nil {
+		m2Fatalf(t, "%v", err)
+	}
 	deadline, hasDeadline := t.Deadline()
-	m2ArmCleanupWith(t, env.sum, deadline, hasDeadline,
+	m2ArmCleanupWith(t, env.sum, deadline, hasDeadline, env.halt.Raise,
 		func(ctx context.Context, vmWait time.Duration, logf func(string, ...any)) *m2CleanupReport {
 			opts := m2CleanupOptions{Apply: true, VMWait: vmWait, Poll: m2DefaultPoll, Session: env.cfg.Session}
 			return m2RunCleanup(ctx, env.client, env.ledger, env.cfg.Dir, opts, logf)
 		})
 }
 
-// m2ArmCleanupWith is m2ArmCleanup with the deadline and the cleaner given,
-// so that the arming can be tested without the API. Runs never overlap: the
-// t.Cleanup run waits for a watchdog run in progress, then runs again.
-func m2ArmCleanupWith(t *testing.T, sum *m2Summary, deadline time.Time, hasDeadline bool, run m2CleanupRunner) {
+// m2CleanupBudget is how long a cleanup run may take when left remains
+// before the deadline: all of it but a reserve, or three quarters of it when
+// little is left, and never less than a second.
+func m2CleanupBudget(left, reserve time.Duration) time.Duration {
+	budget := left - reserve
+	if left < 2*reserve {
+		budget = left * 3 / 4
+	}
+	return max(budget, time.Second)
+}
+
+// m2ArmCleanupWith is m2ArmCleanup with the deadline, the halt and the
+// cleaner given, so that the arming can be tested without the API. Runs
+// never overlap: the t.Cleanup run waits for a watchdog run in progress,
+// then runs again.
+func m2ArmCleanupWith(t testing.TB, sum *m2Summary, deadline time.Time, hasDeadline bool, halt func(), run m2CleanupRunner) {
 	t.Helper()
-	var mu sync.Mutex
+	var (
+		mu    sync.Mutex
+		fired atomic.Bool
+	)
 	serialized := func(ctx context.Context, vmWait time.Duration, logf func(string, ...any)) *m2CleanupReport {
 		mu.Lock()
 		defer mu.Unlock()
@@ -590,13 +747,16 @@ func m2ArmCleanupWith(t *testing.T, sum *m2Summary, deadline time.Time, hasDeadl
 	t.Cleanup(func() {
 		budget := 20 * time.Minute
 		if hasDeadline {
-			budget = min(budget, time.Until(deadline)-30*time.Second)
+			budget = min(budget, m2CleanupBudget(time.Until(deadline), 30*time.Second))
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), budget)
 		defer cancel()
 		rep := serialized(ctx, min(m2DefaultVMWait, budget/2), func(format string, args ...any) { m2Logf(t, format, args...) })
 		for _, line := range rep.Lines() {
 			sum.Addf("cleanup: %s", line)
+		}
+		if fired.Load() {
+			m2Errorf(t, "the watchdog fired before the test ended: the run stopped creating and was cleaned up; raise -timeout")
 		}
 		if rep.Left() > 0 || len(rep.Errs) > 0 {
 			m2Errorf(t, "the cleanup left %d resources of this session and hit %d errors: "+
@@ -609,10 +769,14 @@ func m2ArmCleanupWith(t *testing.T, sum *m2Summary, deadline time.Time, hasDeadl
 		return
 	}
 	timer := time.AfterFunc(delay, func() {
-		budget := time.Until(deadline) - time.Minute
+		fired.Store(true)
+		if halt != nil {
+			halt()
+		}
+		budget := m2CleanupBudget(time.Until(deadline), time.Minute)
 		ctx, cancel := context.WithTimeout(context.Background(), budget)
 		defer cancel()
-		m2Stderrf("watchdog: the test deadline is %s away, running the cleaner", time.Until(deadline).Round(time.Second))
+		m2Stderrf("watchdog: the test deadline is %s away: no new creates, running the cleaner", time.Until(deadline).Round(time.Second))
 		rep := serialized(ctx, budget/2, m2Stderrf)
 		for _, line := range rep.Lines() {
 			m2Stderrf("watchdog: %s", line)

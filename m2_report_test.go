@@ -52,10 +52,23 @@ var m2SanitizeRules = []struct {
 // literals such as error slugs survive.
 var m2TokenRE = regexp.MustCompile(`[A-Za-z0-9+/_=]{32,}`)
 
-// m2Sanitize removes from s the API key in MGC_API_KEY and everything shaped
-// like a UUID, an IP or MAC address, an email, a private key or a token.
+// m2Sanitize removes from s the API key in MGC_API_KEY, the home directory
+// (it names the user) and everything shaped like a UUID, an IP or MAC
+// address, an email, a private key or a token.
 func m2Sanitize(s string) string {
-	return m2SanitizeWith(s, os.Getenv(APIKeyEnv))
+	return m2SanitizeWith(m2RedactHome(s), os.Getenv(APIKeyEnv))
+}
+
+// m2RedactHome writes the user's home directory as ~ in s.
+func m2RedactHome(s string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || len(home) < 2 {
+		return s
+	}
+	for _, form := range []string{home, filepath.ToSlash(home)} {
+		s = strings.ReplaceAll(s, form, "~")
+	}
+	return s
 }
 
 // m2SanitizeWith is m2Sanitize with explicit secrets, for tests.
@@ -131,6 +144,9 @@ type m2RawLog struct {
 	Slog *slog.Logger
 	// Name is the file name, for the summary.
 	Name string
+	// Writer writes to the raw log; the plugin logger of a test writes there
+	// too.
+	Writer io.Writer
 }
 
 // m2OpenRawLog opens ~/.m2t/logs/<session>/<test>.log, closed at the end of
@@ -138,7 +154,7 @@ type m2RawLog struct {
 func m2OpenRawLog(t *testing.T, cfg m2Config) *m2RawLog {
 	t.Helper()
 	if err := os.MkdirAll(cfg.LogDir(), 0o700); err != nil {
-		t.Fatalf("creating log directory: %v", err)
+		m2Fatalf(t, "creating the log directory: %v", err)
 	}
 	name := strings.Map(func(r rune) rune {
 		if r == '-' || r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) {
@@ -148,7 +164,7 @@ func m2OpenRawLog(t *testing.T, cfg m2Config) *m2RawLog {
 	}, t.Name()) + ".log"
 	f, err := os.OpenFile(filepath.Join(cfg.LogDir(), name), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
-		t.Fatalf("opening raw log: %v", err)
+		m2Fatalf(t, "opening the raw log: %v", err)
 	}
 	t.Cleanup(func() { _ = f.Close() })
 
@@ -157,6 +173,7 @@ func m2OpenRawLog(t *testing.T, cfg m2Config) *m2RawLog {
 		Logger: hclog.New(&hclog.LoggerOptions{Name: "m2", Output: w, Level: hclog.Trace}),
 		Slog:   slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		Name:   name,
+		Writer: w,
 	}
 }
 
@@ -190,6 +207,21 @@ type m2HTTPStats struct {
 	slowest  map[string]time.Duration
 	failures map[string]int
 	headers  map[string]struct{}
+	// serverDate is the Date header of the latest answer: the server clock.
+	serverDate time.Time
+}
+
+func (s *m2HTTPStats) noteServerDate(d time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.serverDate = d
+}
+
+// ServerDate is the Date header of the latest answer, zero before any.
+func (s *m2HTTPStats) ServerDate() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.serverDate
 }
 
 func newM2HTTPStats() *m2HTTPStats {
@@ -246,6 +278,54 @@ func (s *m2HTTPStats) Lines() []string {
 		lines = append(lines, "response header names: "+strings.Join(slices.Sorted(maps.Keys(s.headers)), ", "))
 	}
 	return lines
+}
+
+// m2BV1PricePerHour is the public price of a BV1-1-10 VM in br-se1, in R$ per
+// hour with taxes, from the Magalu price table read on 2026-10-25. Billing is
+// per second.
+const m2BV1PricePerHour = 0.047932
+
+// m2VMUsage is the time a session's ledger accounts for, for one resource
+// type.
+type m2VMUsage struct {
+	// VMs counts the resources with a recorded creation.
+	VMs int
+	// Open resources have no confirmed deletion; they count until now.
+	Open int
+	// Unknown resources have a ledger record but no recorded creation time.
+	Unknown int
+	// Seconds is the sum of lifetimes.
+	Seconds float64
+}
+
+// m2VMUsageOf is m2UsageOf for VMs.
+func m2VMUsageOf(idx *m2LedgerIndex, now time.Time) m2VMUsage {
+	return m2UsageOf(idx, m2TypeVM, now)
+}
+
+// m2UsageOf sums, over the records of typ in idx, the time from created_at
+// to deleted_at, or to now when the deletion was never confirmed.
+func m2UsageOf(idx *m2LedgerIndex, typ string, now time.Time) m2VMUsage {
+	var u m2VMUsage
+	for _, r := range idx.Records(typ) {
+		if r.CreatedAt.IsZero() {
+			u.Unknown++
+			continue
+		}
+		end := r.DeletedAt
+		if !r.Deleted || end.IsZero() {
+			end = now
+			u.Open++
+		}
+		u.VMs++
+		u.Seconds += max(end.Sub(r.CreatedAt).Seconds(), 0)
+	}
+	return u
+}
+
+// Cost is the estimated cost in R$, at the BV1-1-10 price.
+func (u m2VMUsage) Cost() float64 {
+	return u.Seconds / 3600 * m2BV1PricePerHour
 }
 
 // m2PathTemplate turns a request path into a template without IDs:

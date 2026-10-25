@@ -16,6 +16,8 @@
 package magalucloud
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -66,7 +68,8 @@ type m2Config struct {
 	// CleanupApply is M2_CLEANUP_APPLY=yes; otherwise the cleaner only lists
 	// what it would delete.
 	CleanupApply bool
-	// Session is M2_SESSION, or the UTC start time as yyyymmddhhmm.
+	// Session is M2_SESSION, or m2NewSession: the UTC start time to the
+	// second plus a random suffix, so two runs never share one by accident.
 	Session string
 	// Dir is ~/.m2t.
 	Dir string
@@ -90,8 +93,11 @@ func m2LoadConfig(lookup func(string) (string, bool), home string, now time.Time
 		SSHKeyPath:   get("M2_SSH_KEY_PATH", filepath.Join(dir, "id_ed25519")),
 		Username:     get("M2_USERNAME", m2DefaultUsername),
 		CleanupApply: get("M2_CLEANUP_APPLY", "") == "yes",
-		Session:      get("M2_SESSION", now.UTC().Format("200601021504")),
+		Session:      get("M2_SESSION", ""),
 		Dir:          dir,
+	}
+	if cfg.Session == "" {
+		cfg.Session = m2NewSession(now)
 	}
 
 	var errs []error
@@ -102,6 +108,15 @@ func m2LoadConfig(lookup func(string) (string, bool), home string, now time.Time
 		errs = append(errs, fmt.Errorf("M2_SESSION %q must match %s", cfg.Session, m2SessionRE))
 	}
 	return cfg, errors.Join(errs...)
+}
+
+// m2NewSession returns a fresh session ID: the UTC time to the second and 4
+// random hex characters, as 20261025123045-a1b2. The group name m2t-<it>
+// matches groupNameRE.
+func m2NewSession(now time.Time) string {
+	var b [2]byte
+	_, _ = rand.Read(b[:])
+	return now.UTC().Format("20060102150405") + "-" + hex.EncodeToString(b[:])
 }
 
 // LedgerPath is the ledger of this session.
@@ -133,11 +148,11 @@ func m2Require(t *testing.T) m2Config {
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		t.Fatalf("finding the home directory: %v", err)
+		m2Fatalf(t, "finding the home directory: %v", err)
 	}
 	cfg, err := m2LoadConfig(os.LookupEnv, home, time.Now())
 	if err != nil {
-		t.Fatal(err)
+		m2Fatalf(t, "%v", err)
 	}
 	return cfg
 }

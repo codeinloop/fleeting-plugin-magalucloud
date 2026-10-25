@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -19,6 +21,8 @@ import (
 	"time"
 
 	sdkclient "github.com/MagaluCloud/mgc-sdk-go/client"
+	"github.com/hashicorp/go-hclog"
+	"gitlab.com/gitlab-org/fleeting/fleeting/provider"
 
 	"gitlab.com/codeinloop/fleeting-plugin-magalucloud/internal/mgcclient"
 )
@@ -76,23 +80,34 @@ func TestM2_LoadConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("m2LoadConfig() = %v", err)
 	}
+	// The default session is the time to the second and a random suffix.
+	if !regexp.MustCompile(`^20261025123000-[0-9a-f]{4}$`).MatchString(cfg.Session) {
+		t.Errorf("default session = %q, want 20261025123000-<4 hex>", cfg.Session)
+	}
 	want := m2Config{
 		Region:      "br-se1",
 		MachineType: "BV1-1-10",
 		Image:       "cloud-ubuntu-24.04 LTS",
 		SSHKeyPath:  filepath.Join(home, ".m2t", "id_ed25519"),
 		Username:    "ubuntu",
-		Session:     "202610251230",
+		Session:     cfg.Session,
 		Dir:         filepath.Join(home, ".m2t"),
 	}
 	if cfg != want {
 		t.Errorf("defaults = %+v, want %+v", cfg, want)
 	}
-	if !groupNameRE.MatchString(cfg.GroupName()) {
+	if !groupNameRE.MatchString(cfg.GroupName()) || !m2SessionRE.MatchString(cfg.Session) {
 		t.Errorf("group name %q does not match %s", cfg.GroupName(), groupNameRE)
 	}
-	if got := cfg.LedgerPath(); got != filepath.Join(home, ".m2t", "ledger-202610251230.jsonl") {
+	if got := cfg.LedgerPath(); got != filepath.Join(home, ".m2t", "ledger-"+cfg.Session+".jsonl") {
 		t.Errorf("LedgerPath() = %q", got)
+	}
+	seen := map[string]bool{}
+	for range 50 {
+		seen[m2NewSession(m2FixtureTime)] = true
+	}
+	if len(seen) < 45 {
+		t.Errorf("50 sessions in the same second gave only %d distinct IDs", len(seen))
 	}
 
 	env := map[string]string{"M2_REGION": "br-ne1", "M2_CLEANUP_APPLY": "yes", "M2_SESSION": "t00-a"}
@@ -122,7 +137,7 @@ func TestM2_PluginConfigOmitsAPIKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.SSHKeyName = "m2t-key-20261025"
+	cfg.SSHKeyName, cfg.Session = "m2t-key-20261025", "202610251230"
 	data, err := json.Marshal(m2PluginConfig(cfg, cfg.GroupName(), 3, true))
 	if err != nil {
 		t.Fatal(err)
@@ -557,38 +572,105 @@ func TestM2_WatchdogDelay(t *testing.T) {
 	}
 }
 
+// m2RecordingTB stands in for the testing.TB of a test whose failure is the
+// expected outcome: it records errors and cleanups instead of acting on
+// them.
+type m2RecordingTB struct {
+	testing.TB
+	mu       sync.Mutex
+	errs     []string
+	cleanups []func()
+}
+
+func (r *m2RecordingTB) Helper()    {}
+func (r *m2RecordingTB) Log(...any) {}
+func (r *m2RecordingTB) Cleanup(f func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cleanups = append(r.cleanups, f)
+}
+
+func (r *m2RecordingTB) Error(args ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.errs = append(r.errs, fmt.Sprint(args...))
+}
+
+// finish runs the recorded cleanups, last first, and returns the errors.
+func (r *m2RecordingTB) finish() []string {
+	r.mu.Lock()
+	fs := slices.Clone(r.cleanups)
+	r.mu.Unlock()
+	for i := len(fs) - 1; i >= 0; i-- {
+		fs[i]()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.errs)
+}
+
 func TestM2_ArmCleanup(t *testing.T) {
-	var calls atomic.Int32
+	var calls, halts atomic.Int32
 	watchdog := make(chan struct{}, 1)
+	left := 0
 	run := func(context.Context, time.Duration, func(string, ...any)) *m2CleanupReport {
 		if calls.Add(1) == 1 {
 			watchdog <- struct{}{}
 		}
-		return &m2CleanupReport{Apply: true, Counts: map[string]*m2CleanupCounts{}}
+		rep := &m2CleanupReport{Apply: true, Scoped: true, Counts: map[string]*m2CleanupCounts{}}
+		rep.count(m2TypeVM).Left = left
+		return rep
 	}
+	halt := func() { halts.Add(1) }
 
+	// The watchdog fires: it raises the halt before cleaning, and the test
+	// then fails, since it ran out of time.
+	tb := &m2RecordingTB{TB: t}
 	sum := &m2Summary{}
-	t.Run("deadline in 2s", func(st *testing.T) {
-		m2ArmCleanupWith(st, sum, time.Now().Add(2*time.Second), true, run)
-		select {
-		case <-watchdog:
-		case <-time.After(10 * time.Second):
-			st.Fatal("the watchdog did not run the cleaner before the deadline")
-		}
-	})
+	m2ArmCleanupWith(tb, sum, time.Now().Add(2*time.Second), true, halt, run)
+	select {
+	case <-watchdog:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the watchdog did not run the cleaner before the deadline")
+	}
+	errs := tb.finish()
 	if got := calls.Load(); got != 2 {
 		t.Errorf("cleaner ran %d times, want 2: once by the watchdog, once by t.Cleanup", got)
 	}
-	if lines := sum.Lines(); len(lines) == 0 || !strings.HasPrefix(lines[0], "cleanup: cleanup mode apply") {
+	if halts.Load() != 1 {
+		t.Errorf("the watchdog raised the halt %d times, want 1", halts.Load())
+	}
+	if len(errs) != 1 || !strings.Contains(errs[0], "watchdog fired") {
+		t.Errorf("errors after the watchdog = %q, want the watchdog failure", errs)
+	}
+	if lines := sum.Lines(); len(lines) == 0 || !strings.HasPrefix(lines[0], "cleanup: cleanup mode apply, scope this session") {
 		t.Errorf("summary = %q", lines)
 	}
 
+	// No deadline: no watchdog, no halt, one run, no failure.
 	calls.Store(0)
-	t.Run("no deadline", func(st *testing.T) {
-		m2ArmCleanupWith(st, &m2Summary{}, time.Time{}, false, run)
-	})
-	if got := calls.Load(); got != 1 {
-		t.Errorf("without a deadline the cleaner ran %d times, want 1 (t.Cleanup only)", got)
+	tb = &m2RecordingTB{TB: t}
+	m2ArmCleanupWith(tb, &m2Summary{}, time.Time{}, false, halt, run)
+	if errs := tb.finish(); len(errs) != 0 || calls.Load() != 1 || halts.Load() != 1 {
+		t.Errorf("without a deadline: %d runs, %d halts, errors %q; want 1 run and no new halt or error", calls.Load(), halts.Load(), errs)
+	}
+
+	// Something left: the test fails.
+	left = 2
+	tb = &m2RecordingTB{TB: t}
+	m2ArmCleanupWith(tb, &m2Summary{}, time.Time{}, false, halt, run)
+	if errs := tb.finish(); len(errs) != 1 || !strings.Contains(errs[0], "left 2 resources") {
+		t.Errorf("with leftovers: errors %q", errs)
+	}
+
+	for _, tc := range []struct{ left, reserve, want time.Duration }{
+		{10 * time.Minute, time.Minute, 9 * time.Minute},
+		{90 * time.Second, time.Minute, 67500 * time.Millisecond},
+		{-time.Minute, time.Minute, time.Second},
+	} {
+		if got := m2CleanupBudget(tc.left, tc.reserve); got != tc.want {
+			t.Errorf("m2CleanupBudget(%s, %s) = %s, want %s", tc.left, tc.reserve, got, tc.want)
+		}
 	}
 }
 
@@ -598,14 +680,288 @@ func TestM2_SecurityGroupSource(t *testing.T) {
 			t.Errorf("m2SSHSource(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
-	for _, bad := range []string{"203.0.113.0/24", "0.0.0.0/0", "2001:db8::1", "2001:db8::1/128", "not-an-ip", ""} {
+	if _, err := m2SSHSource(""); err == nil {
+		t.Error(`m2SSHSource("") accepted it`)
+	}
+	// The checks come before any API call or ledger line: the nil client,
+	// ledger and env would panic otherwise. An empty source is valid for
+	// the security group: it means no ingress rule.
+	ctx := context.Background()
+	for _, bad := range []string{"203.0.113.0/24", "0.0.0.0/0", "2001:db8::1", "2001:db8::1/128", "not-an-ip"} {
 		if _, err := m2SSHSource(bad); err == nil {
 			t.Errorf("m2SSHSource(%q) accepted it", bad)
 		}
-		// The check comes before any API call or ledger line: nil client and
-		// ledger would panic otherwise.
-		if _, err := m2CreateSecurityGroup(context.Background(), nil, nil, bad); err == nil {
+		if _, err := m2CreateSecurityGroup(ctx, nil, nil, m2SecurityGroupName, bad); err == nil {
 			t.Errorf("m2CreateSecurityGroup(%q) accepted it", bad)
 		}
+	}
+	if _, err := m2CreateSecurityGroup(ctx, nil, nil, "default", ""); err == nil {
+		t.Error("m2CreateSecurityGroup accepted a name without the m2t- prefix")
+	}
+	if _, err := m2CreateVM(ctx, nil, m2VMSpec{Name: "web-1"}); err == nil {
+		t.Error("m2CreateVM accepted a name without the m2t- prefix")
+	}
+	if _, err := m2CreateSnapshot(ctx, nil, "nightly", m2FixtureVMID); err == nil {
+		t.Error("m2CreateSnapshot accepted a name without the m2t- prefix")
+	}
+	if _, err := m2RestoreSnapshot(ctx, nil, m2FixtureSnapID, "web-1", ""); err == nil {
+		t.Error("m2RestoreSnapshot accepted a name without the m2t- prefix")
+	}
+}
+
+func TestM2_Session1Helpers(t *testing.T) {
+	for in, want := range map[string]string{
+		"2026-10-25T13:04:05.123456":       "none",
+		"2026-10-25T13:04:05":              "none",
+		"2026-10-25T13:04:05Z":             "Z",
+		"2026-10-25T13:04:05.123456-03:00": "-03:00",
+		"2026-10-25T13:04:05+0000":         "+0000",
+		"":                                 "empty",
+		"20261025":                         "unparsed",
+	} {
+		if got := m2TimestampZone(in); got != want {
+			t.Errorf("m2TimestampZone(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	noZone, err := m2ParseTimestamp("2026-10-25T13:04:05.123456")
+	if err != nil || !noZone.Equal(time.Date(2026, 10, 25, 13, 4, 5, 123456000, time.UTC)) {
+		t.Errorf("m2ParseTimestamp(no zone) = %v, %v; want it read as UTC", noZone, err)
+	}
+	offset, err := m2ParseTimestamp("2026-10-25T13:04:05-03:00")
+	if err != nil || !offset.Equal(time.Date(2026, 10, 25, 16, 4, 5, 0, time.UTC)) {
+		t.Errorf("m2ParseTimestamp(offset) = %v, %v", offset, err)
+	}
+	if _, err := m2ParseTimestamp("yesterday"); err == nil {
+		t.Error("m2ParseTimestamp accepted a word")
+	}
+
+	for d, want := range map[time.Duration]string{
+		40 * time.Second:                 "consistent with UTC",
+		-9 * time.Minute:                 "consistent with UTC",
+		-3*time.Hour + 30*time.Second:    "consistent with UTC-3 (Brasilia time) written without a zone",
+		-3*time.Hour - 5*time.Minute:     "consistent with UTC-3 (Brasilia time) written without a zone",
+		2 * time.Hour:                    "inconclusive",
+		-90 * time.Minute:                "inconclusive",
+		3*time.Hour + 30*time.Second:     "inconclusive",
+		-3*time.Hour - 11*time.Minute:    "inconclusive",
+		m2ClockWindow + time.Millisecond: "inconclusive",
+	} {
+		if got := m2ClassifyClock(d); got != want {
+			t.Errorf("m2ClassifyClock(%s) = %q, want %q", d, got, want)
+		}
+	}
+	if got := m2Signed(41500 * time.Millisecond); got != "+42s" {
+		t.Errorf("m2Signed(41.5s) = %q", got)
+	}
+	if got := m2Signed(-3 * time.Hour); got != "-3h0m0s" {
+		t.Errorf("m2Signed(-3h) = %q", got)
+	}
+
+	body := []byte(`{"public_ips":[
+		{"id":"ip-null","port_id":null,"created_at":"2026-10-25T13:04:05.123456","status":"created","description":"x"},
+		{"id":"ip-set","port_id":"p-1","created_at":"2026-10-25T13:04:05Z"},
+		{"id":"ip-empty","port_id":""},
+		{"id":"ip-absent"}]}`)
+	raw, err := m2ParseRawPublicIPs(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"ip-null": "null", "ip-set": "set", "ip-empty": "empty string", "ip-absent": "absent"} {
+		if got := m2JSONForm(raw[id].PortID); got != want {
+			t.Errorf("port_id form of %s = %q, want %q", id, got, want)
+		}
+	}
+	if r := raw["ip-null"]; r.Status != "created" || m2Deref(r.Description) != "x" || r.ExternalID != nil {
+		t.Errorf("ip-null = %+v", r)
+	}
+	if _, err := m2ParseRawPublicIPs([]byte("not json")); err == nil {
+		t.Error("m2ParseRawPublicIPs accepted garbage")
+	}
+
+	for logs, want := range map[string]string{
+		"[WARN] plugin: deleted leaked public IP of a deleted instance: instance=x":                              "deleted the leaked IP",
+		"[WARN] plugin: could not delete leaked public IP, will retry: instance=x":                               "delete failed, will retry",
+		"[WARN] plugin: unattached public IP with the address of a deleted instance was created at another time": "left it: created at another time",
+		"[WARN] plugin: unattached public IP of deleted instance has no comparable created_at, leaving it":       "left it: no comparable created_at",
+		"[INFO] plugin: public IP of deleted instance is now attached elsewhere, leaving it":                     "left it: attached elsewhere",
+		"[DEBUG] plugin: public IP of deleted instance released: instance=x":                                     "released by the API",
+		"[WARN] plugin: could not list public IPs to check the ones of deleted instances":                        "public IP listing failed",
+		"[INFO] plugin: instance group inventory: count=1":                                                       "no check logged",
+	} {
+		if got := m2LeakedIPOutcome(logs); got != want {
+			t.Errorf("m2LeakedIPOutcome(%q) = %q, want %q", logs, got, want)
+		}
+	}
+
+	// Real hclog output, with the implied args the plugin's Init adds.
+	var buf bytes.Buffer
+	lg := hclog.New(&hclog.LoggerOptions{Name: "plugin", Output: &buf, Level: hclog.Trace}).
+		With("group", "m2t-s", "region", "br-se1")
+	lg.Info("instance group inventory", "count", 2, "instances", []string{"a", "b"})
+	lg.Debug("instance created", "instance", m2FixtureVMID, "name", "m2t-s-0123abcd")
+	lg.Info("instance group inventory", "count", 0, "instances", []string{})
+	if got := m2InventoryCount(buf.String()); got != 0 {
+		t.Errorf("m2InventoryCount() = %d, want the last count, 0, in:\n%s", got, buf.String())
+	}
+	if got := m2InventoryCount("nothing"); got != -1 {
+		t.Errorf("m2InventoryCount(nothing) = %d, want -1", got)
+	}
+	if got := m2PluginCreated(buf.String()); len(got) != 1 || got[0] != [2]string{m2FixtureVMID, "m2t-s-0123abcd"} {
+		t.Errorf("m2PluginCreated() = %q", got)
+	}
+
+	states := map[string]provider.State{"a": provider.StateCreating, "b": provider.StateCreating, "c": provider.StateRunning}
+	if got := m2StateCounts(states); got != "creating x2, running x1" {
+		t.Errorf("m2StateCounts() = %q", got)
+	}
+	if got := m2StateCounts(nil); got != "none" {
+		t.Errorf("m2StateCounts(nil) = %q", got)
+	}
+
+	ts := []m2Transition{
+		{State: "running/completed", At: 0},
+		{State: "deleting/deleting", At: 2 * time.Second},
+		{State: "deleted/deleted", At: 8 * time.Second},
+		{State: m2Gone, At: 38 * time.Second},
+	}
+	if got := m2Transitions(ts); got != "[running/completed@0s deleting/deleting@2s deleted/deleted@8s 404@38s]" {
+		t.Errorf("m2Transitions() = %q", got)
+	}
+	if got := m2TimeIn(ts, "deleted/"); got != "30s" {
+		t.Errorf("m2TimeIn(deleted) = %q, want 30s", got)
+	}
+	if got := m2TimeIn(ts, "stopped/"); got != "0s (never seen)" {
+		t.Errorf("m2TimeIn(stopped) = %q", got)
+	}
+}
+
+func TestM2_Watch(t *testing.T) {
+	seq := []string{"creating/provisioning", "creating/provisioning", "running/completed"}
+	i := 0
+	read := func(context.Context) (string, error) {
+		st := seq[min(i, len(seq)-1)]
+		i++
+		return st, nil
+	}
+	ts, ok := m2Watch(context.Background(), time.Millisecond, time.Second, read, m2Running)
+	if !ok || len(ts) != 2 || ts[0].State != "creating/provisioning" || ts[1].State != "running/completed" {
+		t.Errorf("m2Watch() = %v, %v; want two transitions ending running", ts, ok)
+	}
+
+	failing := func(context.Context) (string, error) { return "", fmt.Errorf("no answer") }
+	ts, ok = m2Watch(context.Background(), time.Millisecond, 20*time.Millisecond, failing, m2Running)
+	if ok || len(ts) != 0 {
+		t.Errorf("m2Watch(failing) = %v, %v; want a timeout with no state", ts, ok)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	if _, ok := m2Watch(ctx, time.Hour, time.Hour, failing, m2Running); ok || time.Since(start) > time.Second {
+		t.Error("m2Watch ignored a cancelled context")
+	}
+
+	for st, want := range map[string]bool{"running/completed": true, "creating/creating_error_quota": true, m2Gone: true, "creating/provisioning": false} {
+		if got := m2CreateDone(st); got != want {
+			t.Errorf("m2CreateDone(%q) = %v", st, got)
+		}
+	}
+}
+
+func TestM2_Usage(t *testing.T) {
+	dir := t.TempDir()
+	l, err := m2OpenLedger(dir, "use", RegionBRSE1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := m2FixtureTime
+	l.now = func() time.Time { return base.Add(time.Hour) }
+	for _, step := range []func() error{
+		func() error { return l.CreatedAt(m2TypeVM, "m2t-a", m2FixtureVMID, 0, base) },
+		func() error { return l.Deleted(m2TypeVM, "m2t-a", m2FixtureVMID) },
+		func() error { return l.CreatedAt(m2TypeVM, "m2t-b", m2FixtureOtherID, 0, base.Add(30*time.Minute)) },
+		func() error { return l.Deleted(m2TypeVM, "m2t-c", m2FixtureSnapID) },
+		func() error { return l.Created(m2TypeSnapshot, "m2t-snap", m2FixtureImageID, http.StatusCreated) },
+	} {
+		if err := step(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idx, err := m2ReadLedgerFiles(filepath.Join(dir, "ledger-use.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := m2VMUsageOf(idx, base.Add(2*time.Hour))
+	if u.VMs != 2 || u.Open != 1 || u.Unknown != 1 || u.Seconds != 3600+5400 {
+		t.Errorf("usage = %+v; want 2 VMs, 1 open, 1 unknown, 9000 s", u)
+	}
+	if got, want := fmt.Sprintf("%.6f", u.Cost()), fmt.Sprintf("%.6f", 2.5*m2BV1PricePerHour); got != want {
+		t.Errorf("Cost() = %s, want %s", got, want)
+	}
+	if r, _ := idx.Lookup(m2TypeVM, m2FixtureVMID); !r.CreatedAt.Equal(base) || !r.DeletedAt.Equal(base.Add(time.Hour)) {
+		t.Errorf("record times = %v, %v", r.CreatedAt, r.DeletedAt)
+	}
+}
+
+func TestM2_SafetyHelpers(t *testing.T) {
+	// Increase joins one error per failed create: every API message goes.
+	apiErr := func(name string) error {
+		return fmt.Errorf("creating instance %s: %w", name, &mgcclient.APIError{
+			StatusCode: http.StatusBadRequest, Slug: "bad_request", Message: "tenant acme-corp: invalid image"})
+	}
+	joined := fmt.Errorf("increase: %w", errors.Join(apiErr("m2t-s-0000000a"), apiErr("m2t-s-0000000b")))
+	out := m2ErrString(joined)
+	if strings.Contains(out, "acme-corp") || strings.Count(out, `slug "bad_request"`) != 2 || !strings.Contains(out, "m2t-s-0000000b") {
+		t.Errorf("m2ErrString(joined) = %q, want both errors reduced to status and slug", out)
+	}
+
+	// The home directory names the user.
+	home := filepath.Join(t.TempDir(), "someuser")
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if got := m2Sanitize("open " + filepath.Join(home, ".m2t", "ledger-x.jsonl") + ": denied"); strings.Contains(got, "someuser") {
+		t.Errorf("m2Sanitize kept the home directory: %q", got)
+	}
+
+	sg, sgName := m2FixtureSGID, "m2t-sg-s"
+	for _, tc := range []struct {
+		entries []string
+		want    bool
+	}{
+		{[]string{sg}, true},
+		{[]string{sgName}, true},
+		{[]string{sg, sgName}, true},
+		{[]string{sg, m2FixtureOtherID}, false},
+		{[]string{"default"}, false},
+		{nil, false},
+	} {
+		if got := m2OnlySessionSG(tc.entries, sg, sgName); got != tc.want {
+			t.Errorf("m2OnlySessionSG(%q) = %v, want %v", tc.entries, got, tc.want)
+		}
+	}
+
+	if m2Session1WorstCase != 139*time.Minute {
+		t.Errorf("session 1 worst case = %s, want 2h19m", m2Session1WorstCase)
+	}
+	now := m2FixtureTime
+	need := m2Session1WorstCase + m2Session1Margin
+	if err := m2CheckDeadline(now, now.Add(150*time.Minute), true, need); err == nil || !strings.Contains(err.Error(), "-timeout 160m") {
+		t.Errorf("m2CheckDeadline(150m) = %v, want a refusal asking for 160m", err)
+	}
+	if err := m2CheckDeadline(now, now.Add(160*time.Minute), true, need); err != nil {
+		t.Errorf("m2CheckDeadline(160m) = %v", err)
+	}
+	if err := m2CheckDeadline(now, time.Time{}, false, need); err != nil {
+		t.Errorf("m2CheckDeadline(no deadline) = %v", err)
+	}
+
+	// The halt: raised before Bind cancels at once; Raised on nil is false.
+	h := newM2Halt()
+	h.Raise()
+	ctx, cancel := h.Bind(context.Background())
+	defer cancel()
+	if ctx.Err() == nil || !h.Raised() || (*m2Halt)(nil).Raised() {
+		t.Error("a raised halt does not cancel a context bound afterwards")
 	}
 }

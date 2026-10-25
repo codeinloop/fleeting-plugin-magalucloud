@@ -74,6 +74,7 @@ vet:
   stage: check
   script:
     - go vet ./...
+    - go vet -tags integration ./...
 
 lint:
   stage: check
@@ -88,6 +89,8 @@ test:
     CGO_ENABLED: "1"
   script:
     - go test -race -count=1 -covermode=atomic -coverprofile=coverage.txt ./...
+    # The M2 harness tests; the ones that call the API skip without M2_CONFIRM.
+    - go test -tags integration -run '^TestM2_' -count=1 .
     - go tool cover -func=coverage.txt
     - go run github.com/boumenot/gocover-cobertura@${GOCOVER_COBERTURA_VERSION} < coverage.txt > coverage.xml
   coverage: '/total:\s+\(statements\)\s+\d+.\d+%/'
