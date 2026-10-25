@@ -1,20 +1,40 @@
-# Pipeline policy (spec D-019):
-#   - merge request and branch pipelines: vet, lint, test (race + coverage),
-#     build linux/amd64 and linux/arm64, and a verified dist/ layout. Nothing is
+# Pipeline policy:
+#   - merge request pipelines: vet, lint, test (race + coverage), build
+#     linux/amd64 and linux/arm64, and a verified dist/ layout. Nothing is
 #     pushed anywhere.
-#   - tag pipelines for vX.Y.Z only: OCI artifact, keyless signature, checksums
-#     and GitLab release. These jobs never run on branches or merge requests.
+#   - branch push pipelines never run, main included (see workflow below).
+#   - tag pipelines run every check again. For vX.Y.Z tags only they also
+#     publish: OCI artifact, keyless signature, checksums and GitLab release.
+#     These release jobs never run on branches or merge requests.
+#   - "New pipeline" in the UI and scheduled pipelines still run, on any ref.
+#     Pipelines started through the API or with a trigger token run only for
+#     tags; on branches they are filtered out.
+#   - a new commit on a merge request cancels the superseded pipeline, running
+#     jobs included. Release jobs are never cancelled.
+# This relies on project settings listed in CONTRIBUTING.md.
 # Runs on the GitLab.com SaaS shared runners: no runner tags are set.
 
 workflow:
+  auto_cancel:
+    # Cancel every interruptible job of a superseded pipeline, running or not.
+    on_new_commit: interruptible
   rules:
-    # Merge request pipelines.
+    # Merge request pipelines carry all the checks.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    # A branch with an open merge request is already covered above.
-    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
-      when: never
-    - if: $CI_COMMIT_BRANCH
+    # Tag pipelines run everything, so a release always re-verifies.
     - if: $CI_COMMIT_TAG
+    # Manual escape hatch: "New pipeline" in the UI and scheduled pipelines.
+    - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule"
+    # Branch push pipelines never run, main included. The merge method is
+    # fast-forward, automatic rebase before merge is off, "Pipelines must
+    # succeed" is on and main is protected with push allowed to no one. So
+    # main only receives the same tree that a passing merge request pipeline
+    # tested (squash gives it a new SHA), and running it again on main would
+    # be a pure duplicate. If any of those settings change, this rule is no
+    # longer safe. In particular, with automatic rebase on, GitLab rebases at
+    # merge time and main gets a tree that no pipeline ran.
+    - if: $CI_COMMIT_BRANCH
+      when: never
 
 stages:
   - check
@@ -36,6 +56,8 @@ variables:
 
 default:
   image: $GO_IMAGE
+  # A new commit on a merge request cancels these jobs (workflow:auto_cancel).
+  interruptible: true
   cache:
     key:
       files:
@@ -112,10 +134,13 @@ package:
 
 # Everything below runs only for release tags (vX.Y.Z).
 # Each release job needs vet, lint and test, so a failing check cannot publish.
+# Release jobs are not interruptible: a release must never be cancelled halfway
+# through publishing.
 
 release-oci:
   stage: release
   <<: *release_tag_rules
+  interruptible: false
   needs:
     - job: vet
       artifacts: false
@@ -135,6 +160,7 @@ release-oci:
 checksums:
   stage: release
   <<: *release_tag_rules
+  interruptible: false
   needs:
     - job: vet
       artifacts: false
@@ -160,6 +186,7 @@ gitlab-release:
   stage: release
   image: $RELEASE_IMAGE
   <<: *release_tag_rules
+  interruptible: false
   needs:
     - job: checksums
       artifacts: false
