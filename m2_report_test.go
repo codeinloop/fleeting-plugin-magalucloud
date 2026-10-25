@@ -328,6 +328,51 @@ func (u m2VMUsage) Cost() float64 {
 	return u.Seconds / 3600 * m2BV1PricePerHour
 }
 
+// m2SessionLedger reads the ledger of the session, with the lines this
+// process could not write.
+func m2SessionLedger(env *m2Env) (*m2LedgerIndex, error) {
+	idx, err := m2ReadLedgerFiles(env.cfg.LedgerPath())
+	if err != nil {
+		return nil, err
+	}
+	idx.Add(env.ledger.Unrecorded()...)
+	return idx, nil
+}
+
+// m2SummarizeUsage adds to the summary the VM-seconds and estimated cost of
+// the VMs of idx, and the lifetimes of its other resources, each counted
+// until now when its deletion was never confirmed.
+func m2SummarizeUsage(env *m2Env, idx *m2LedgerIndex, now time.Time) m2VMUsage {
+	u := m2VMUsageOf(idx, now)
+	env.sum.Addf("usage: %d VMs, %.0f VM-seconds (%.1f VM-minutes), %d without a confirmed deletion (counted until now), %d without a creation time",
+		u.VMs, u.Seconds, u.Seconds/60, u.Open, u.Unknown)
+	env.sum.Addf("usage: estimated cost R$ %.4f, VMs only, at R$ %.6f/h per VM (BV1-1-10 price; machine type %s)",
+		u.Cost(), m2BV1PricePerHour, env.cfg.MachineType)
+	for _, typ := range []string{m2TypePublicIP, m2TypeSnapshot, m2TypeSecurityGroup} {
+		o := m2UsageOf(idx, typ, now)
+		env.sum.Addf("usage: %s: %d, %.0f seconds in all, %d without a confirmed deletion, %d without a creation time; not priced in the public table",
+			typ, o.VMs, o.Seconds, o.Open, o.Unknown)
+	}
+	return u
+}
+
+// m2LongestVMLife is the longest lifetime among the VMs of idx, until now
+// for those without a confirmed deletion.
+func m2LongestVMLife(idx *m2LedgerIndex, now time.Time) time.Duration {
+	var longest time.Duration
+	for _, r := range idx.Records(m2TypeVM) {
+		if r.CreatedAt.IsZero() {
+			continue
+		}
+		end := r.DeletedAt
+		if !r.Deleted || end.IsZero() {
+			end = now
+		}
+		longest = max(longest, end.Sub(r.CreatedAt))
+	}
+	return longest
+}
+
 // m2PathTemplate turns a request path into a template without IDs:
 // /br-se1/compute/v1/instances/<uuid> becomes .../instances/{id}.
 func m2PathTemplate(path string) string {

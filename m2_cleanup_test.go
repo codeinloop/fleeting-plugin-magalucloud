@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/MagaluCloud/mgc-sdk-go/compute"
+	"github.com/MagaluCloud/mgc-sdk-go/network"
 )
 
 // The tenant of the M2 runs has other live workloads, so the cleaner selects
@@ -34,6 +35,11 @@ import (
 // The cleanup a test arms for itself is narrower: it reads only the ledger
 // of its session, and a label selects a VM only when it is the exact group
 // label of that session, so it never touches another session's resources.
+//
+// The listing alone does not prove that a resource is gone: it may show a VM
+// late, or not at all, while its ID already answers. So every run also reads
+// by ID each VM and public IP of its ledger without a confirmed deletion,
+// under the same rules, and whatever it cannot confirm gone counts as left.
 
 // Cleaner timings.
 const (
@@ -154,8 +160,12 @@ func (inv *m2Inventory) Selected(typ string) []m2Resource {
 	return out
 }
 
-// Find returns the resource typ/id if it was listed as a candidate.
+// Find returns the resource typ/id if it was listed as a candidate. A nil
+// inventory lists nothing.
 func (inv *m2Inventory) Find(typ, id string) (m2Resource, bool) {
+	if inv == nil {
+		return m2Resource{}, false
+	}
 	for _, r := range inv.Resources {
 		if r.Type == typ && r.ID == id {
 			return r, true
@@ -293,10 +303,14 @@ type m2CleanupCounts struct {
 	Failed int
 	// Deleting resources still listed but on their way out.
 	Deleting int
-	// Left selected resources still listed at the end.
+	// Left selected resources still listed at the end, and ledger records
+	// whose deletion could not be confirmed.
 	Left int
 	// Unselected m2t- resources that the rules do not allow to touch.
 	Unselected int
+	// Checked ledger records read by ID, Gone the ones a read found gone,
+	// Unconfirmed the ones whose deletion could not be confirmed.
+	Checked, Gone, Unconfirmed int
 }
 
 // m2CleanupReport is the outcome of one cleaner run.
@@ -312,7 +326,10 @@ type m2CleanupReport struct {
 	// Rechecks is the number of inventories taken after the first deletion
 	// pass, while VMs asked of the plugin might still appear.
 	Rechecks int
-	Errs     []error
+	// UnconfirmedNames are the ledger records not confirmed deleted, as
+	// "type name: why".
+	UnconfirmedNames []string
+	Errs             []error
 }
 
 func (r *m2CleanupReport) count(typ string) *m2CleanupCounts {
@@ -340,16 +357,23 @@ func (r *m2CleanupReport) Lines() []string {
 	if r.Scoped {
 		scope = "this session"
 	}
-	lines := make([]string, 0, 1+len(m2Types)+len(r.OpenIntentNames)+len(r.Errs))
+	lines := make([]string, 0, 1+len(m2Types)+len(r.OpenIntentNames)+len(r.UnconfirmedNames)+len(r.Errs))
 	lines = append(lines, fmt.Sprintf("cleanup mode %s, scope %s: %d ledgers, %d unreadable lines, %d creates without an ID, %d rechecks",
 		mode, scope, r.Ledgers, r.BadLines, r.OpenIntents, r.Rechecks))
 	for _, typ := range m2Types {
 		c := r.count(typ)
-		lines = append(lines, fmt.Sprintf("%s: selected %d, deleted %d, failed %d, deleting %d, left %d, m2t- named but not selectable %d",
-			typ, c.Selected, c.Deleted, c.Failed, c.Deleting, c.Left, c.Unselected))
+		line := fmt.Sprintf("%s: selected %d, deleted %d, failed %d, deleting %d, left %d, m2t- named but not selectable %d",
+			typ, c.Selected, c.Deleted, c.Failed, c.Deleting, c.Left, c.Unselected)
+		if typ == m2TypeVM || typ == m2TypePublicIP {
+			line += fmt.Sprintf("; ledger records read by ID %d, gone %d, not confirmed deleted %d", c.Checked, c.Gone, c.Unconfirmed)
+		}
+		lines = append(lines, line)
 	}
 	for _, name := range r.OpenIntentNames {
 		lines = append(lines, "create without an ID, check the console: "+name)
+	}
+	for _, name := range r.UnconfirmedNames {
+		lines = append(lines, "NOT CONFIRMED DELETED, check the console: "+name)
 	}
 	for _, err := range r.Errs {
 		lines = append(lines, "error: "+m2PluginError(err))
@@ -403,6 +427,12 @@ func m2ScopeOf(dir string, l *m2Ledger, session string) m2CleanupScope {
 // listing for a while after its create was accepted. A session's run then
 // takes the inventory again every m2RecheckEvery, for up to m2RecheckFor,
 // deleting what appears, until two passes in a row find nothing.
+//
+// Then, because a listing that never shows a VM proves nothing, every VM and
+// public IP of the ledger without a confirmed deletion is read by ID and,
+// if it still exists, deleted under the same rules and waited for (see
+// m2SweepLedger). Each one not confirmed gone counts as left and is named in
+// the report.
 func m2RunCleanup(ctx context.Context, c *m2Client, l *m2Ledger, dir string, opts m2CleanupOptions, logf func(string, ...any)) *m2CleanupReport {
 	rep := &m2CleanupReport{Apply: opts.Apply, Scoped: opts.Session != "", Counts: map[string]*m2CleanupCounts{}}
 	if opts.VMWait <= 0 {
@@ -430,7 +460,9 @@ func m2RunCleanup(ctx context.Context, c *m2Client, l *m2Ledger, dir string, opt
 		for _, typ := range m2Types {
 			rep.count(typ).Selected = len(inv.Selected(typ))
 		}
+		unconfirmed := m2SweepLedger(ctx, c, l, scope, inv, opts, rep, logf)
 		m2TallyLeft(rep, idx, inv)
+		m2TallyUnconfirmed(rep, inv, unconfirmed)
 		return rep
 	}
 
@@ -463,6 +495,8 @@ func m2RunCleanup(ctx context.Context, c *m2Client, l *m2Ledger, dir string, opt
 		}
 	}
 
+	unconfirmed := m2SweepLedger(ctx, c, l, scope, nil, opts, rep, logf)
+
 	if idx, err = scope.read(); err != nil {
 		rep.Errs = append(rep.Errs, err)
 		return rep
@@ -470,6 +504,7 @@ func m2RunCleanup(ctx context.Context, c *m2Client, l *m2Ledger, dir string, opt
 	final := m2TakeInventory(ctx, c, idx, scope.groupLabel)
 	rep.Errs = append(rep.Errs, final.Errs...)
 	m2TallyLeft(rep, idx, final)
+	m2TallyUnconfirmed(rep, final, unconfirmed)
 
 	// A delete is confirmed when the resource is no longer listed; a type
 	// that could not be listed confirms nothing.
@@ -577,15 +612,7 @@ func m2CleanVMs(ctx context.Context, c *m2Client, l *m2Ledger, inv *m2Inventory,
 
 	pending := map[string]m2Resource{}
 	for _, vm := range vms {
-		if vm.PublicIPv4 != "" {
-			for i := range ips {
-				if m2Deref(ips[i].PublicIP) == vm.PublicIPv4 && m2Deref(ips[i].PortID) == vm.PrimaryPortID && vm.PrimaryPortID != "" {
-					if err := l.Address(vm.Name, m2Deref(ips[i].ID), vm.PublicIPv4); err != nil {
-						rep.Errs = append(rep.Errs, err)
-					}
-				}
-			}
-		}
+		m2RecordVMAddress(l, ips, vm.Name, vm.PublicIPv4, vm.PrimaryPortID, rep)
 		logf("deleting vm %s %s (%s)", vm.Name, vm.ID, vm.Reason)
 		if err := c.DeleteInstance(ctx, vm.ID); err != nil && !m2IsNotFound(err) {
 			// Still wait: a VM already being deleted refuses a second delete.
@@ -617,6 +644,263 @@ func m2CleanVMs(ctx context.Context, c *m2Client, l *m2Ledger, inv *m2Inventory,
 	}
 	for _, vm := range pending {
 		logf("vm %s %s still exists after %s", vm.Name, vm.ID, opts.VMWait)
+	}
+}
+
+// m2RecordVMAddress records in the ledger the public IP attached to the
+// primary port of a VM about to be deleted, so that the IP step can still
+// delete it if the API leaves it behind.
+func m2RecordVMAddress(l *m2Ledger, ips []network.PublicIPResponse, vmName, address, portID string, rep *m2CleanupReport) {
+	if address == "" || portID == "" {
+		return
+	}
+	for i := range ips {
+		if m2Deref(ips[i].PublicIP) == address && m2Deref(ips[i].PortID) == portID {
+			if err := l.Address(vmName, m2Deref(ips[i].ID), address); err != nil {
+				rep.Errs = append(rep.Errs, err)
+			}
+		}
+	}
+}
+
+// m2Unconfirmed is a ledger record whose deletion a cleaner run could not
+// confirm.
+type m2Unconfirmed struct {
+	Type, ID, Name, Why string
+}
+
+// m2InstanceGone reports a VM read in state or status deleted.
+func m2InstanceGone(inst *compute.Instance) bool {
+	return inst != nil && (inst.State == "deleted" || inst.Status == "deleted")
+}
+
+// m2SweepLedger reads by ID every VM and public IP that the scope's ledger
+// records without a confirmed deletion. The listing may show a VM late, or
+// not at all, while its ID already answers; the listing passes then miss it,
+// and a report that only counts the listing would say nothing is left.
+//
+// A VM that still exists under an m2t- name is deleted with its public IP,
+// after its address is recorded, and waited for until a read answers 404 or
+// state deleted. A public IP still there is deleted only under the public IP
+// rule (owner with the prefix, same address, detached), then waited for
+// until 404. Everything else is never touched. Each record confirmed gone
+// gets its deletion line; the others are returned with why, to count as
+// left.
+//
+// A dry run only reads, writes nothing, and skips the records the listing in
+// listed already showed: the listing pass reports those.
+func m2SweepLedger(ctx context.Context, c *m2Client, l *m2Ledger, scope m2CleanupScope, listed *m2Inventory,
+	opts m2CleanupOptions, rep *m2CleanupReport, logf func(string, ...any)) []m2Unconfirmed {
+	idx, err := scope.read()
+	if err != nil {
+		rep.Errs = append(rep.Errs, err)
+		return nil
+	}
+	out := m2SweepVMs(ctx, c, l, idx, listed, opts, rep, logf)
+	// Read again: the VM step recorded the addresses of the VMs it deleted.
+	if idx, err = scope.read(); err != nil {
+		rep.Errs = append(rep.Errs, err)
+		return out
+	}
+	return append(out, m2SweepIPs(ctx, c, l, idx, listed, opts, rep, logf)...)
+}
+
+// m2SweepTargets returns the records of typ without a confirmed deletion,
+// sorted by name. A record of another region cannot be read by this client:
+// a 404 there would prove nothing, so it is returned apart, unconfirmed.
+func m2SweepTargets(idx *m2LedgerIndex, typ, region string) ([]m2LedgerRecord, []m2Unconfirmed) {
+	var (
+		own   []m2LedgerRecord
+		other []m2Unconfirmed
+	)
+	for _, rec := range idx.Records(typ) {
+		switch {
+		case rec.Deleted:
+		case rec.Region != "" && rec.Region != region:
+			other = append(other, m2Unconfirmed{Type: typ, ID: rec.ID, Name: rec.Name,
+				Why: "recorded in region " + rec.Region + ": run the cleaner there"})
+		default:
+			own = append(own, rec)
+		}
+	}
+	slices.SortFunc(own, func(a, b m2LedgerRecord) int { return strings.Compare(a.Name+a.ID, b.Name+b.ID) })
+	return own, other
+}
+
+// m2ConfirmGone records the deletion of a record a read found gone, unless
+// the run is dry.
+func m2ConfirmGone(l *m2Ledger, opts m2CleanupOptions, rep *m2CleanupReport, rec m2LedgerRecord) {
+	if !opts.Apply {
+		return
+	}
+	if err := l.Deleted(rec.Type, rec.Name, rec.ID); err != nil {
+		rep.Errs = append(rep.Errs, err)
+	}
+}
+
+// m2SweepVMs is the VM step of m2SweepLedger.
+func m2SweepVMs(ctx context.Context, c *m2Client, l *m2Ledger, idx *m2LedgerIndex, listed *m2Inventory,
+	opts m2CleanupOptions, rep *m2CleanupReport, logf func(string, ...any)) []m2Unconfirmed {
+	counts := rep.count(m2TypeVM)
+	targets, out := m2SweepTargets(idx, m2TypeVM, c.region)
+	var (
+		pending []m2LedgerRecord
+		ips     []network.PublicIPResponse
+		ipsRead bool
+	)
+	for _, rec := range targets {
+		if _, ok := listed.Find(m2TypeVM, rec.ID); ok {
+			continue
+		}
+		counts.Checked++
+		unconfirmed := func(why string) {
+			out = append(out, m2Unconfirmed{Type: m2TypeVM, ID: rec.ID, Name: rec.Name, Why: why})
+		}
+		inst, err := c.GetInstance(ctx, rec.ID)
+		switch {
+		case m2IsNotFound(err) || (err == nil && m2InstanceGone(inst)):
+			counts.Gone++
+			m2ConfirmGone(l, opts, rep, rec)
+		case err != nil:
+			rep.Errs = append(rep.Errs, err)
+			unconfirmed("its read failed")
+		case !strings.HasPrefix(m2Deref(inst.Name), m2Prefix):
+			unconfirmed("its ID now names a VM without the " + m2Prefix + " prefix, not touched")
+		case !opts.Apply:
+			logf("would delete vm %s %s (ledger, read by ID)", rec.Name, rec.ID)
+			unconfirmed("dry run")
+		default:
+			if !ipsRead {
+				if ips, err = c.ListPublicIPs(ctx); err != nil {
+					rep.Errs = append(rep.Errs, err)
+				}
+				ipsRead = true
+			}
+			if p := m2PrimaryInterface(inst); p != nil {
+				m2RecordVMAddress(l, ips, m2Deref(inst.Name), m2Deref(p.AssociatedPublicIpv4), p.ID, rep)
+			}
+			logf("deleting vm %s %s (ledger, read by ID)", rec.Name, rec.ID)
+			if err := c.DeleteInstance(ctx, rec.ID); err != nil && !m2IsNotFound(err) {
+				// Still wait: a VM already being deleted refuses a second delete.
+				counts.Failed++
+				rep.Errs = append(rep.Errs, err)
+			}
+			pending = append(pending, rec)
+		}
+	}
+
+	left := m2AwaitGone(ctx, pending, opts, func(ctx context.Context, id string) bool {
+		inst, err := c.GetInstance(ctx, id)
+		return m2IsNotFound(err) || (err == nil && m2InstanceGone(inst))
+	}, func(rec m2LedgerRecord) {
+		counts.Deleted++
+		m2ConfirmGone(l, opts, rep, rec)
+	})
+	for _, rec := range left {
+		out = append(out, m2Unconfirmed{Type: m2TypeVM, ID: rec.ID, Name: rec.Name,
+			Why: "still exists " + opts.VMWait.String() + " after its delete"})
+	}
+	return out
+}
+
+// m2SweepIPs is the public IP step of m2SweepLedger.
+func m2SweepIPs(ctx context.Context, c *m2Client, l *m2Ledger, idx *m2LedgerIndex, listed *m2Inventory,
+	opts m2CleanupOptions, rep *m2CleanupReport, logf func(string, ...any)) []m2Unconfirmed {
+	counts := rep.count(m2TypePublicIP)
+	targets, out := m2SweepTargets(idx, m2TypePublicIP, c.region)
+	var pending []m2LedgerRecord
+	for _, rec := range targets {
+		if _, ok := listed.Find(m2TypePublicIP, rec.ID); ok {
+			continue
+		}
+		counts.Checked++
+		unconfirmed := func(why string) {
+			out = append(out, m2Unconfirmed{Type: m2TypePublicIP, ID: rec.ID, Name: rec.Name, Why: why})
+		}
+		ip, err := c.GetPublicIP(ctx, rec.ID)
+		if m2IsNotFound(err) || (err == nil && m2Deref(ip.Status) == "deleted") {
+			counts.Gone++
+			m2ConfirmGone(l, opts, rep, rec)
+			continue
+		}
+		if err != nil {
+			rep.Errs = append(rep.Errs, err)
+			unconfirmed("its read failed")
+			continue
+		}
+		ok, why := m2SelectPublicIP(rec.ID, m2Deref(ip.PublicIP), m2Deref(ip.PortID), idx)
+		switch {
+		case !ok:
+			unconfirmed(why + ", not touched")
+		case !opts.Apply:
+			logf("would delete public_ip %s %s (ledger, read by ID)", rec.Name, rec.ID)
+			unconfirmed("dry run")
+		default:
+			logf("deleting public_ip %s %s (ledger, read by ID)", rec.Name, rec.ID)
+			if err := c.DeletePublicIP(ctx, rec.ID); err != nil && !m2IsNotFound(err) {
+				counts.Failed++
+				rep.Errs = append(rep.Errs, err)
+			}
+			pending = append(pending, rec)
+		}
+	}
+
+	left := m2AwaitGone(ctx, pending, opts, func(ctx context.Context, id string) bool {
+		ip, err := c.GetPublicIP(ctx, id)
+		return m2IsNotFound(err) || (err == nil && m2Deref(ip.Status) == "deleted")
+	}, func(rec m2LedgerRecord) {
+		counts.Deleted++
+		m2ConfirmGone(l, opts, rep, rec)
+	})
+	for _, rec := range left {
+		out = append(out, m2Unconfirmed{Type: m2TypePublicIP, ID: rec.ID, Name: rec.Name,
+			Why: "still exists " + opts.VMWait.String() + " after its delete"})
+	}
+	return out
+}
+
+// m2AwaitGone reads each record every opts.Poll, for up to opts.VMWait,
+// until gone says so, calling confirmed for each; it returns the ones still
+// there.
+func m2AwaitGone(ctx context.Context, recs []m2LedgerRecord, opts m2CleanupOptions,
+	gone func(context.Context, string) bool, confirmed func(m2LedgerRecord)) []m2LedgerRecord {
+	deadline := time.Now().Add(opts.VMWait)
+	for len(recs) > 0 && ctx.Err() == nil {
+		recs = slices.DeleteFunc(recs, func(rec m2LedgerRecord) bool {
+			if !gone(ctx, rec.ID) {
+				return false
+			}
+			confirmed(rec)
+			return true
+		})
+		if len(recs) == 0 || time.Now().After(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(opts.Poll):
+		}
+	}
+	return recs
+}
+
+// m2TallyUnconfirmed counts each ledger record not confirmed deleted as left,
+// whatever the listing said of it, and names it in the report.
+func m2TallyUnconfirmed(rep *m2CleanupReport, inv *m2Inventory, unconfirmed []m2Unconfirmed) {
+	for _, u := range unconfirmed {
+		c := rep.count(u.Type)
+		c.Unconfirmed++
+		r, ok := inv.Find(u.Type, u.ID)
+		switch {
+		case ok && r.Selected && !r.Deleting():
+			// m2TallyLeft counted it as left already.
+		case ok && r.Selected:
+			c.Deleting--
+			c.Left++
+		default:
+			c.Left++
+		}
+		rep.UnconfirmedNames = append(rep.UnconfirmedNames, u.Type+" "+u.Name+": "+u.Why)
 	}
 }
 
@@ -705,10 +989,18 @@ func m2Armable(env *m2Env) error {
 // session's resources are never touched.
 func m2ArmCleanup(t *testing.T, env *m2Env) {
 	t.Helper()
+	deadline, hasDeadline := t.Deadline()
+	m2ArmCleanupUntil(t, env, deadline, hasDeadline)
+}
+
+// m2ArmCleanupUntil is m2ArmCleanup with the test deadline given, so that
+// its wiring (the claim, the halt, the session scope) can be tested with a
+// deadline seconds away.
+func m2ArmCleanupUntil(t testing.TB, env *m2Env, deadline time.Time, hasDeadline bool) {
+	t.Helper()
 	if err := m2Armable(env); err != nil {
 		m2Fatalf(t, "%v", err)
 	}
-	deadline, hasDeadline := t.Deadline()
 	m2ArmCleanupWith(t, env.sum, deadline, hasDeadline, env.halt.Raise,
 		func(ctx context.Context, vmWait time.Duration, logf func(string, ...any)) *m2CleanupReport {
 			opts := m2CleanupOptions{Apply: true, VMWait: vmWait, Poll: m2DefaultPoll, Session: env.cfg.Session}
@@ -757,6 +1049,9 @@ func m2ArmCleanupWith(t testing.TB, sum *m2Summary, deadline time.Time, hasDeadl
 		}
 		if fired.Load() {
 			m2Errorf(t, "the watchdog fired before the test ended: the run stopped creating and was cleaned up; raise -timeout")
+		}
+		for _, name := range rep.UnconfirmedNames {
+			m2Errorf(t, "not confirmed deleted, check the console: %s", name)
 		}
 		if rep.Left() > 0 || len(rep.Errs) > 0 {
 			m2Errorf(t, "the cleanup left %d resources of this session and hit %d errors: "+

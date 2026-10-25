@@ -45,7 +45,7 @@ func TestM2_T00_Preflight(t *testing.T) {
 	m2PreflightSSHKey(t, env)
 
 	for _, region := range []string{RegionBRSE1, RegionBRNE1} {
-		c, err := m2NewClient(os.Getenv(APIKeyEnv), region, env.raw, env.stats)
+		c, err := m2NewClient(os.Getenv(APIKeyEnv), region, env.transport, env.raw, env.stats)
 		if err != nil {
 			m2Fatalf(t, "%v", err)
 		}

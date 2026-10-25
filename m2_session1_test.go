@@ -66,17 +66,28 @@ const m2Session1Margin = 15 * time.Minute
 // it to zero.
 var m2Session1Need = m2Session1WorstCase + m2Session1Margin
 
-// m2CheckDeadline refuses to start when the go test -timeout deadline is
-// closer than need: the watchdog would then cut the run short. No deadline
-// means no -timeout kill, which is fine.
-func m2CheckDeadline(now, deadline time.Time, hasDeadline bool, need time.Duration) error {
+// m2ListedFor and m2ListedPoll pace T02's wait for the plugin's VMs to show
+// in the listing. The fake tenant shortens them.
+var (
+	m2ListedFor  = m2ListedWait
+	m2ListedPoll = m2StatePoll
+)
+
+// m2CheckDeadline refuses to start what when the go test -timeout deadline
+// is closer than need: the watchdog would then cut the run short. No
+// deadline means no -timeout kill, which is fine.
+func m2CheckDeadline(now, deadline time.Time, hasDeadline bool, need time.Duration, what string) error {
 	if !hasDeadline || deadline.Sub(now) >= need {
 		return nil
 	}
-	// Suggest the next 10 minutes past need, written as go test takes it.
-	suggest := int((need+time.Minute+10*time.Minute-1)/(10*time.Minute)) * 10
-	return fmt.Errorf("the -timeout deadline is %s away, session 1 needs at least %s (worst-case waits plus margin): run with -timeout %dm or more",
-		deadline.Sub(now).Round(time.Minute), need, suggest)
+	return fmt.Errorf("the -timeout deadline is %s away, %s needs at least %s (worst-case waits plus margin): run with -timeout %dm or more",
+		deadline.Sub(now).Round(time.Minute), what, need, m2SuggestTimeout(need))
+}
+
+// m2SuggestTimeout is the -timeout, in minutes, to give a test that needs
+// need: the next 10 minutes past need plus a minute.
+func m2SuggestTimeout(need time.Duration) int {
+	return int((need+time.Minute+10*time.Minute-1)/(10*time.Minute)) * 10
 }
 
 // m2Gone is the state of a resource whose read answers 404.
@@ -116,7 +127,7 @@ func TestM2_Session1(t *testing.T) {
 // asking, so it must never be armed on a session another run uses.
 func m2RunSession1(t *testing.T, env *m2Env) {
 	deadline, hasDeadline := t.Deadline()
-	if err := m2CheckDeadline(time.Now(), deadline, hasDeadline, m2Session1Need); err != nil {
+	if err := m2CheckDeadline(time.Now(), deadline, hasDeadline, m2Session1Need, "session 1"); err != nil {
 		t.Fatal(err)
 	}
 	if env.cfg.SSHKeyName == "" {
@@ -366,9 +377,15 @@ func (s *m2S1) watchVMs(ctx context.Context, vms []*m2S1VM, timeout time.Duratio
 
 // pluginLogger writes the plugin logs at Trace to the raw log and to plog.
 func (s *m2S1) pluginLogger() hclog.Logger {
+	return m2PluginLogger(s.env, s.plog)
+}
+
+// m2PluginLogger is a plugin logger at Trace that writes to the raw log and
+// to plog, which the tests search for messages.
+func m2PluginLogger(env *m2Env, plog *m2LogBuffer) hclog.Logger {
 	return hclog.New(&hclog.LoggerOptions{
 		Name:   "plugin",
-		Output: io.MultiWriter(s.env.raw.Writer, s.plog),
+		Output: io.MultiWriter(env.raw.Writer, plog),
 		Level:  hclog.Trace,
 	})
 }
@@ -644,10 +661,10 @@ func (s *m2S1) t02Lifecycle(t *testing.T) {
 	start = time.Now()
 	for {
 		states = s.update(t)
-		if len(states) >= 2 || time.Since(start) > m2ListedWait {
+		if len(states) >= 2 || time.Since(start) > m2ListedFor {
 			break
 		}
-		time.Sleep(m2StatePoll)
+		time.Sleep(m2ListedPoll)
 	}
 	env.sum.Addf("T02 Update after Increase: %d VMs listed within %s, states: %s",
 		len(states), time.Since(start).Round(time.Second), m2StateCounts(states))
@@ -1291,23 +1308,13 @@ func (s *m2S1) teardown(t *testing.T) {
 // reportUsage adds the lifetimes of the session's resources and the
 // estimated cost of its VMs, from its ledger, to the summary.
 func (s *m2S1) reportUsage() {
-	idx, err := m2ReadLedgerFiles(s.env.cfg.LedgerPath())
+	idx, err := m2SessionLedger(s.env)
 	if err != nil {
 		s.env.sum.Addf("usage: reading the ledger: %v", err)
 		return
 	}
-	idx.Add(s.env.ledger.Unrecorded()...)
 	now := time.Now()
-	u := m2VMUsageOf(idx, now)
-	s.env.sum.Addf("usage: %d VMs, %.0f VM-seconds (%.1f VM-minutes), %d without a confirmed deletion (counted until now), %d without a creation time",
-		u.VMs, u.Seconds, u.Seconds/60, u.Open, u.Unknown)
-	s.env.sum.Addf("usage: estimated cost R$ %.4f, VMs only, at R$ %.6f/h per VM (BV1-1-10 price; machine type %s)",
-		u.Cost(), m2BV1PricePerHour, s.env.cfg.MachineType)
-	for _, typ := range []string{m2TypePublicIP, m2TypeSnapshot, m2TypeSecurityGroup} {
-		o := m2UsageOf(idx, typ, now)
-		s.env.sum.Addf("usage: %s: %d, %.0f seconds in all, %d without a confirmed deletion, %d without a creation time; R$ 0 today",
-			typ, o.VMs, o.Seconds, o.Open, o.Unknown)
-	}
+	m2SummarizeUsage(s.env, idx, now)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

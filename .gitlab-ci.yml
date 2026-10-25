@@ -80,7 +80,8 @@ lint:
   stage: check
   image: $GOLANGCI_LINT_IMAGE
   script:
-    - golangci-lint run ./...
+    # The integration tag adds the M2 harness files to the default build.
+    - golangci-lint run --build-tags integration ./...
 
 test:
   stage: check
@@ -90,7 +91,9 @@ test:
   script:
     - go test -race -count=1 -covermode=atomic -coverprofile=coverage.txt ./...
     # The M2 harness tests; the ones that call the API skip without M2_CONFIRM.
-    - go test -tags integration -run '^TestM2_' -count=1 .
+    # Project or group CI variables override the YAML, so the guards are
+    # unset on the command itself.
+    - env -u M2_CONFIRM -u MGC_API_KEY go test -tags integration -run '^TestM2_' -count=1 .
     - go tool cover -func=coverage.txt
     - go run github.com/boumenot/gocover-cobertura@${GOCOVER_COBERTURA_VERSION} < coverage.txt > coverage.xml
   coverage: '/total:\s+\(statements\)\s+\d+.\d+%/'

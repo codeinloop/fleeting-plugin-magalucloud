@@ -37,6 +37,9 @@ type m2Env struct {
 	sum    *m2Summary
 	client *m2Client
 	ledger *m2Ledger
+	// transport carries every request of the helper clients: the real
+	// network, or a fake tenant.
+	transport http.RoundTripper
 	// halt is raised by the watchdog; the ledger shares it.
 	halt *m2Halt
 	// claimed is set by m2ClaimSession: only then may a session cleanup be
@@ -45,22 +48,36 @@ type m2Env struct {
 }
 
 // m2Setup checks the guards and opens the raw log, the ledger and the helper
-// client of the configured region. The sanitized summary is printed when the
-// test ends.
+// client of the configured region, on the real network. The sanitized
+// summary is printed when the test ends.
 func m2Setup(t *testing.T) *m2Env {
 	t.Helper()
-	return m2NewEnv(t, m2Require(t), os.Getenv(APIKeyEnv))
+	cfg := m2Require(t)
+	if err := m2CheckRealTransport(http.DefaultTransport); err != nil {
+		t.Fatal(err)
+	}
+	return m2NewEnv(t, cfg, os.Getenv(APIKeyEnv), http.DefaultTransport)
+}
+
+// m2CheckRealTransport refuses a fake tenant where the real network is
+// expected: a run against it would report fake findings as real ones.
+func m2CheckRealTransport(rt http.RoundTripper) error {
+	if _, fake := rt.(*m2Fake); fake {
+		return errors.New("http.DefaultTransport is the fake tenant: refusing to run a real M2 test against it")
+	}
+	return nil
 }
 
 // m2NewEnv builds the environment of a test from its configuration and key.
-func m2NewEnv(t *testing.T, cfg m2Config, apiKey string) *m2Env {
+// Every helper request goes through transport.
+func m2NewEnv(t *testing.T, cfg m2Config, apiKey string, transport http.RoundTripper) *m2Env {
 	t.Helper()
 	raw := m2OpenRawLog(t, cfg)
-	env := &m2Env{cfg: cfg, raw: raw, stats: newM2HTTPStats(), sum: &m2Summary{}, halt: newM2Halt()}
+	env := &m2Env{cfg: cfg, raw: raw, stats: newM2HTTPStats(), sum: &m2Summary{}, halt: newM2Halt(), transport: transport}
 	t.Cleanup(func() { m2PrintSummary(t, raw, env.sum, env.stats) })
 
 	var err error
-	if env.client, err = m2NewClient(apiKey, cfg.Region, raw, env.stats); err != nil {
+	if env.client, err = m2NewClient(apiKey, cfg.Region, transport, raw, env.stats); err != nil {
 		m2Fatalf(t, "%v", err)
 	}
 	if env.ledger, err = m2OpenLedger(cfg.Dir, cfg.Session, cfg.Region); err != nil {
@@ -209,10 +226,15 @@ func m2RegionURL(region string) (sdkclient.MgcUrl, error) {
 	}
 }
 
-// m2NewClient builds the helper client of region. It performs no request.
-func m2NewClient(apiKey, region string, raw *m2RawLog, stats *m2HTTPStats) (*m2Client, error) {
+// m2NewClient builds the helper client of region on transport, given
+// explicitly so that a test can never pick up whatever http.DefaultTransport
+// holds at the time. It performs no request.
+func m2NewClient(apiKey, region string, transport http.RoundTripper, raw *m2RawLog, stats *m2HTTPStats) (*m2Client, error) {
 	if apiKey == "" {
 		return nil, errors.New("m2 client: empty API key")
+	}
+	if transport == nil {
+		return nil, errors.New("m2 client: no transport")
 	}
 	base, err := m2RegionURL(region)
 	if err != nil {
@@ -221,7 +243,7 @@ func m2NewClient(apiKey, region string, raw *m2RawLog, stats *m2HTTPStats) (*m2C
 	httpClient := &http.Client{
 		Timeout: m2HTTPTimeout,
 		Transport: &m2Transport{
-			next:    http.DefaultTransport,
+			next:    transport,
 			limiter: rate.NewLimiter(m2ReadLimit, m2ReadBurst),
 			stats:   stats,
 			raw:     raw.Logger.Named("http." + region),
@@ -563,6 +585,12 @@ func (c *m2Client) DeleteSnapshot(ctx context.Context, id string) error {
 func (c *m2Client) ListPublicIPs(ctx context.Context) ([]network.PublicIPResponse, error) {
 	ips, err := c.netReads.PublicIPs().List(ctx)
 	return ips, m2Wrap("listing public ips", err)
+}
+
+// GetPublicIP reads one public IP.
+func (c *m2Client) GetPublicIP(ctx context.Context, id string) (*network.PublicIPResponse, error) {
+	ip, err := c.netReads.PublicIPs().Get(ctx, id)
+	return ip, m2Wrap("getting public ip "+id, err)
 }
 
 // DeletePublicIP deletes a public IP.

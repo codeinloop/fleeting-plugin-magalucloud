@@ -946,13 +946,14 @@ func TestM2_SafetyHelpers(t *testing.T) {
 	}
 	now := m2FixtureTime
 	need := m2Session1WorstCase + m2Session1Margin
-	if err := m2CheckDeadline(now, now.Add(150*time.Minute), true, need); err == nil || !strings.Contains(err.Error(), "-timeout 160m") {
+	if err := m2CheckDeadline(now, now.Add(150*time.Minute), true, need, "session 1"); err == nil ||
+		!strings.Contains(err.Error(), "-timeout 160m") || !strings.Contains(err.Error(), "session 1 needs") {
 		t.Errorf("m2CheckDeadline(150m) = %v, want a refusal asking for 160m", err)
 	}
-	if err := m2CheckDeadline(now, now.Add(160*time.Minute), true, need); err != nil {
+	if err := m2CheckDeadline(now, now.Add(160*time.Minute), true, need, "session 1"); err != nil {
 		t.Errorf("m2CheckDeadline(160m) = %v", err)
 	}
-	if err := m2CheckDeadline(now, time.Time{}, false, need); err != nil {
+	if err := m2CheckDeadline(now, time.Time{}, false, need, "session 1"); err != nil {
 		t.Errorf("m2CheckDeadline(no deadline) = %v", err)
 	}
 

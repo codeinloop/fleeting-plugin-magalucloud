@@ -4,10 +4,12 @@ package magalucloud
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,11 +29,13 @@ import (
 // session claim, the scope of the session cleanup, the ledger order, the
 // single-attempt creates, the halt and the whole of session 1.
 //
-// m2InstallFake puts it in http.DefaultTransport for one test only, so the
-// tests that call the real API, in the same binary, are untouched; the
-// clients built during the test (the helper's and the plugin's) capture it.
-// It refuses any host but api.magalu.cloud and any request without the
-// fake key: nothing here reaches the network.
+// The helper client of a fake run gets the fake as its transport explicitly.
+// The plugin builds its own client at Init from http.DefaultTransport, so
+// m2InstallFake also puts the fake there for one test only, and m2FakeEnv
+// refuses to build a run until it is: the tests that call the real API, in
+// the same binary, are untouched. The fake refuses any host but
+// api.magalu.cloud and any request without the fake key: nothing here
+// reaches the network.
 
 const (
 	m2FakeKey     = "fake-m2-tenant-key-material-0000"
@@ -66,11 +71,20 @@ type m2FakeVM struct {
 	Gone                            bool
 	// hidden is how many more listings leave the VM out.
 	hidden int
+	// undeletable refuses every delete with a 409.
+	undeletable bool
+	// ErrorSlug is the asynchronous error of a VM left in a creation error.
+	ErrorSlug string
 }
+
+// m2FakeForever hides a VM from every listing.
+const m2FakeForever = math.MaxInt
 
 type m2FakeIP struct {
 	ID, IP, PortID, CreatedAt string
 	Gone                      bool
+	// hidden leaves the IP out of every listing; a read by ID still finds it.
+	hidden bool
 }
 
 type m2FakeNamed struct {
@@ -100,6 +114,36 @@ type m2Fake struct {
 	createAnyway bool
 	// hideNewVMs leaves each new VM out of that many listings.
 	hideNewVMs int
+	// hidePluginVMs leaves every VM the plugin creates out of all listings;
+	// a read by ID still finds it.
+	hidePluginVMs bool
+	// extraSG is added to the security groups of every new VM, as a default
+	// group the API would add.
+	extraSG string
+	// onHelperCreate runs on each helper create, after the intent check;
+	// onPluginCreate on each VM create of the plugin, before the fake
+	// answers it.
+	onHelperCreate func(typ, name string)
+	onPluginCreate func(*http.Request)
+	// quota, when set, is how many VMs may hold quota at once, the
+	// pre-existing ones included. A create beyond it is refused with HTTP
+	// 403 and quotaSlug at the root of the body or, with quotaAsync,
+	// accepted and then shown in status creating_error_quota_instance with
+	// quotaSlug as the VM's error.
+	quota      int
+	quotaAsync bool
+	quotaSlug  string
+	// labelRule, when set, refuses with a 422 "generic" every VM create
+	// whose labels it matches; foldLabels lowercases the labels a VM keeps.
+	// maxProbeVMs is the most m2t-probe- VMs alive at once.
+	labelRule   func([]string) bool
+	foldLabels  bool
+	maxProbeVMs int
+	// stuckProbeDeletes refuses that many deletes of m2t-probe- VMs with a
+	// 409.
+	stuckProbeDeletes int
+	// rateLimitLabel answers 429 to every VM create that has this label.
+	rateLimitLabel string
 	// ledgerPath is checked on every helper create: its last line must be
 	// the intent of that create.
 	ledgerPath string
@@ -117,15 +161,24 @@ func m2InstallFake(t *testing.T, f *m2Fake) *m2Fake {
 	http.DefaultTransport, m2ReadLimit = f, rate.Inf
 	prevRecheck, prevRecheckFor := m2RecheckEvery, m2RecheckFor
 	prevResolve, prevResolveFor := m2ResolveEvery, m2ResolveFor
-	prevNeed := m2Session1Need
+	prevNeed, prevT10Need, prevT10Poll := m2Session1Need, m2T10Need, m2T10Poll
+	prevT10Ready, prevT10Gone, prevT04bNeed := m2T10ReadyFor, m2T10GoneFor, m2T04bNeed
+	prevT04bRunning, prevT04bDelete := m2T04bRunningFor, m2T04bDeleteFor
+	prevListedFor, prevListedPoll := m2ListedFor, m2ListedPoll
 	m2RecheckEvery, m2RecheckFor = 10*time.Millisecond, 3*time.Second
 	m2ResolveEvery, m2ResolveFor = 10*time.Millisecond, 200*time.Millisecond
-	m2Session1Need = 0
+	m2Session1Need, m2T10Need, m2T10Poll = 0, 0, 10*time.Millisecond
+	m2T10ReadyFor, m2T10GoneFor, m2T04bNeed = 2*time.Second, 2*time.Second, 0
+	m2T04bRunningFor, m2T04bDeleteFor = 2*time.Second, 2*time.Second
+	m2ListedFor, m2ListedPoll = 300*time.Millisecond, 10*time.Millisecond
 	t.Cleanup(func() {
 		http.DefaultTransport, m2ReadLimit = prevTransport, prevRate
 		m2RecheckEvery, m2RecheckFor = prevRecheck, prevRecheckFor
 		m2ResolveEvery, m2ResolveFor = prevResolve, prevResolveFor
-		m2Session1Need = prevNeed
+		m2Session1Need, m2T10Need, m2T10Poll = prevNeed, prevT10Need, prevT10Poll
+		m2T10ReadyFor, m2T10GoneFor, m2T04bNeed = prevT10Ready, prevT10Gone, prevT04bNeed
+		m2T04bRunningFor, m2T04bDeleteFor = prevT04bRunning, prevT04bDelete
+		m2ListedFor, m2ListedPoll = prevListedFor, prevListedPoll
 	})
 	return f
 }
@@ -172,21 +225,35 @@ func m2FakeOtherLedger(t *testing.T, dir string) {
 }
 
 // m2FakeEnv builds the environment of a run of session against the fake,
-// which must be installed first.
+// which must be installed first: the plugin's client takes
+// http.DefaultTransport at Init.
 func m2FakeEnv(t *testing.T, f *m2Fake, session string) *m2Env {
 	t.Helper()
+	if err := m2CheckFakeInstalled(f); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv(APIKeyEnv, m2FakeKey)
 	vars := map[string]string{"M2_SSH_KEY_NAME": "m2t-key", "M2_SESSION": session}
 	cfg, err := m2LoadConfig(func(k string) (string, bool) { v, ok := vars[k]; return v, ok }, t.TempDir(), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := m2NewEnv(t, cfg, m2FakeKey)
+	env := m2NewEnv(t, cfg, m2FakeKey, f)
 	f.mu.Lock()
 	f.ledgerPath = cfg.LedgerPath()
 	f.mu.Unlock()
 	m2FakeOtherLedger(t, cfg.Dir)
 	return env
+}
+
+// m2CheckFakeInstalled refuses a fake run unless f is http.DefaultTransport,
+// which the plugin's client takes at Init: otherwise the plugin would reach
+// the real API while the helper talks to the fake.
+func m2CheckFakeInstalled(f *m2Fake) error {
+	if f == nil || http.DefaultTransport != http.RoundTripper(f) {
+		return errors.New("the fake tenant is not http.DefaultTransport: call m2InstallFake before m2FakeEnv")
+	}
+	return nil
 }
 
 func (f *m2Fake) id() string {
@@ -213,8 +280,11 @@ func (f *m2Fake) posts(path string) int {
 }
 
 // checkIntent records a violation unless the ledger's last line is the
-// intent of this create.
+// intent of this create, then runs the onHelperCreate hook.
 func (f *m2Fake) checkIntent(typ, name string) {
+	if f.onHelperCreate != nil {
+		defer f.onHelperCreate(typ, name)
+	}
 	b, err := os.ReadFile(f.ledgerPath)
 	if err != nil {
 		f.violations = append(f.violations, fmt.Sprintf("create %s %s: no ledger", typ, name))
@@ -240,6 +310,13 @@ func (f *m2Fake) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if r.Header.Get("X-API-Key") != m2FakeKey {
 		return nil, errors.New("fake tenant: request without the key")
+	}
+	f.mu.Lock()
+	hook := f.onPluginCreate
+	f.mu.Unlock()
+	if hook != nil && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/compute/v1/instances") &&
+		!strings.Contains(r.Header.Get("User-Agent"), "m2-tests") {
+		hook(r)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -272,6 +349,15 @@ func m2FakePage[T any](items []T, q url.Values) ([]T, map[string]any) {
 	return page, map[string]any{"page": map[string]any{"offset": off, "limit": lim, "count": len(page), "total": total}}
 }
 
+// json renders the IP as the API does: a detached one has a null port_id.
+func (ip *m2FakeIP) json() map[string]any {
+	m := map[string]any{"id": ip.ID, "public_ip": ip.IP, "status": "created", "created_at": ip.CreatedAt, "port_id": nil}
+	if ip.PortID != "" {
+		m["port_id"] = ip.PortID
+	}
+	return m
+}
+
 func (f *m2Fake) ipOfPort(port string) *m2FakeIP {
 	for _, ip := range f.ips {
 		if !ip.Gone && port != "" && ip.PortID == port {
@@ -287,8 +373,25 @@ func (f *m2Fake) vmJSON(vm *m2FakeVM) map[string]any {
 	if ip := f.ipOfPort(vm.PortID); ip != nil {
 		iface["associated_public_ipv4"] = ip.IP
 	}
-	return map[string]any{"id": vm.ID, "name": vm.Name, "labels": vm.Labels, "state": vm.State, "status": vm.Status,
-		"created_at": vm.CreatedAt.Format(time.RFC3339Nano), "network": map[string]any{"interfaces": []any{iface}}}
+	out := map[string]any{"id": vm.ID, "name": vm.Name, "labels": vm.Labels, "state": vm.State, "status": vm.Status,
+		"created_at": vm.CreatedAt.Format(time.RFC3339Nano), "network": map[string]any{"interfaces": []any{iface}},
+		"machine_type": map[string]any{"id": "t1", "name": "BV1-1-10", "vcpus": 1, "ram": 1024, "disk": 10}}
+	if vm.ErrorSlug != "" {
+		out["error"] = map[string]string{"slug": vm.ErrorSlug, "message": "tenant acme-corp has no quota left"}
+	}
+	return out
+}
+
+// quotaHeld counts the VMs that hold quota: the live ones not in a
+// creation error.
+func (f *m2Fake) quotaHeld() int {
+	n := 0
+	for _, vm := range f.vms {
+		if !vm.Gone && vm.ErrorSlug == "" {
+			n++
+		}
+	}
+	return n
 }
 
 // m2FakeCreate is the part of a create body the fake reads.
@@ -298,14 +401,22 @@ type m2FakeCreate struct {
 	Instance struct {
 		ID string `json:"id"`
 	} `json:"instance"`
-	Network *struct {
-		AssociatePublicIP *bool `json:"associate_public_ip"`
-		Interface         *struct {
-			SecurityGroups []struct {
-				ID string `json:"id"`
-			} `json:"security_groups"`
-		} `json:"interface"`
-	} `json:"network"`
+	Network *m2FakeNetwork `json:"network"`
+}
+
+// m2FakeNetwork is the network part of a VM create body.
+type m2FakeNetwork struct {
+	AssociatePublicIP *bool `json:"associate_public_ip"`
+	Interface         *struct {
+		SecurityGroups []struct {
+			ID string `json:"id"`
+		} `json:"security_groups"`
+	} `json:"interface"`
+}
+
+// newPrivateVM adds a VM without a public IP, as a test fixture.
+func (f *m2Fake) newPrivateVM(name string, labels []string) *m2FakeVM {
+	return f.newVM(m2FakeCreate{Name: name, Network: &m2FakeNetwork{AssociatePublicIP: m2Ptr(false)}}, labels)
 }
 
 func (f *m2Fake) newVM(req m2FakeCreate, labels []string) *m2FakeVM {
@@ -321,6 +432,9 @@ func (f *m2Fake) newVM(req m2FakeCreate, labels []string) *m2FakeVM {
 				vm.SGs = append(vm.SGs, sg.ID)
 			}
 		}
+	}
+	if f.extraSG != "" {
+		vm.SGs = append(vm.SGs, f.extraSG)
 	}
 	f.vms = append(f.vms, vm)
 	if public {
@@ -379,10 +493,39 @@ func (f *m2Fake) route(method, path string, q url.Values, body []byte, helper bo
 		if helper {
 			f.checkIntent(m2TypeVM, req.Name)
 		}
+		if f.rateLimitLabel != "" && slices.Contains(req.Labels, f.rateLimitLabel) {
+			return http.StatusTooManyRequests, errBody("too_many_requests")
+		}
+		if f.labelRule != nil && f.labelRule(req.Labels) {
+			return http.StatusUnprocessableEntity, errBody("generic")
+		}
+		if f.foldLabels {
+			for i, l := range req.Labels {
+				req.Labels[i] = strings.ToLower(l)
+			}
+		}
+		if f.quota > 0 && f.quotaHeld() >= f.quota {
+			if !f.quotaAsync {
+				return http.StatusForbidden, errBody(f.quotaSlug)
+			}
+			vm := f.newVM(req, req.Labels)
+			vm.State, vm.Status, vm.ErrorSlug = "error", "creating_error_quota_instance", f.quotaSlug
+			return http.StatusCreated, m2FakeJSON(map[string]string{"id": vm.ID})
+		}
 		st, create := f.refuse(m2TypeVM, helper)
 		var vm *m2FakeVM
 		if create {
 			vm = f.newVM(req, req.Labels)
+			if !helper && f.hidePluginVMs {
+				vm.hidden = m2FakeForever
+			}
+			probes := 0
+			for _, x := range f.vms {
+				if !x.Gone && strings.HasPrefix(x.Name, m2Prefix+"probe-") {
+					probes++
+				}
+			}
+			f.maxProbeVMs = max(f.maxProbeVMs, probes)
 		}
 		if st != 0 {
 			return st, errBody("fake_refused")
@@ -397,6 +540,13 @@ func (f *m2Fake) route(method, path string, q url.Values, body []byte, helper bo
 				return http.StatusOK, m2FakeJSON(f.vmJSON(vm))
 			}
 			if method == http.MethodDelete {
+				if vm.undeletable {
+					return http.StatusConflict, errBody("fake_conflict")
+				}
+				if f.stuckProbeDeletes > 0 && strings.HasPrefix(vm.Name, m2Prefix+"probe-") {
+					f.stuckProbeDeletes--
+					return http.StatusConflict, errBody("fake_conflict")
+				}
 				if ip := f.ipOfPort(vm.PortID); ip != nil {
 					if q.Get("delete_public_ip") == "true" {
 						ip.Gone = true
@@ -479,16 +629,18 @@ func (f *m2Fake) route(method, path string, q url.Values, body []byte, helper bo
 	case method == http.MethodGet && p == "/network/v0/public_ips":
 		list := []map[string]any{}
 		for _, ip := range f.ips {
-			if ip.Gone {
-				continue
+			if !ip.Gone && !ip.hidden {
+				list = append(list, ip.json())
 			}
-			m := map[string]any{"id": ip.ID, "public_ip": ip.IP, "status": "created", "created_at": ip.CreatedAt, "port_id": nil}
-			if ip.PortID != "" {
-				m["port_id"] = ip.PortID
-			}
-			list = append(list, m)
 		}
 		return http.StatusOK, m2FakeJSON(map[string]any{"public_ips": list})
+	case method == http.MethodGet && strings.HasPrefix(p, "/network/v0/public_ips/"):
+		for _, ip := range f.ips {
+			if ip.ID == last && !ip.Gone {
+				return http.StatusOK, m2FakeJSON(ip.json())
+			}
+		}
+		return http.StatusNotFound, errBody("not_found")
 	case method == http.MethodDelete && strings.HasPrefix(p, "/network/v0/public_ips/"):
 		for _, ip := range f.ips {
 			if ip.ID == last && !ip.Gone {
@@ -560,6 +712,16 @@ func m2FakeSettings() provider.Settings {
 // leaks.
 func m2FakeAudit(t *testing.T, f *m2Fake, env *m2Env, extra ...string) {
 	t.Helper()
+	for _, p := range m2FakeAuditProblems(f, env, extra...) {
+		t.Error(p)
+	}
+}
+
+// m2FakeAuditProblems is m2FakeAudit's findings, for a run whose own outcome
+// is reported elsewhere.
+func m2FakeAuditProblems(f *m2Fake, env *m2Env, extra ...string) []string {
+	var problems []string
+	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 	pre := map[string]bool{}
 	for _, id := range slices.Concat(m2FakePreexisting, extra) {
 		pre[id] = true
@@ -569,7 +731,7 @@ func m2FakeAudit(t *testing.T, f *m2Fake, env *m2Env, extra ...string) {
 	for _, vm := range f.vms {
 		switch {
 		case pre[vm.ID] && vm.Gone:
-			t.Errorf("pre-existing VM %s was deleted", vm.Name)
+			add("pre-existing VM %s was deleted", vm.Name)
 		case !pre[vm.ID] && !vm.Gone:
 			left = append(left, "vm "+vm.Name)
 		}
@@ -577,7 +739,7 @@ func m2FakeAudit(t *testing.T, f *m2Fake, env *m2Env, extra ...string) {
 	for _, ip := range f.ips {
 		switch {
 		case pre[ip.ID] && ip.Gone:
-			t.Errorf("pre-existing public IP %s was deleted", ip.ID)
+			add("pre-existing public IP %s was deleted", ip.ID)
 		case !pre[ip.ID] && !ip.Gone:
 			left = append(left, "public ip "+ip.ID)
 		}
@@ -585,7 +747,7 @@ func m2FakeAudit(t *testing.T, f *m2Fake, env *m2Env, extra ...string) {
 	for _, x := range slices.Concat(f.snaps, f.sgs) {
 		switch {
 		case pre[x.ID] && x.Gone:
-			t.Errorf("pre-existing %s was deleted", x.Name)
+			add("pre-existing %s was deleted", x.Name)
 		case !pre[x.ID] && !x.Gone:
 			left = append(left, x.Name)
 		}
@@ -594,32 +756,33 @@ func m2FakeAudit(t *testing.T, f *m2Fake, env *m2Env, extra ...string) {
 	f.mu.Unlock()
 
 	if len(left) > 0 {
-		t.Errorf("left in the tenant: %q", left)
+		add("left in the tenant: %q", left)
 	}
 	for _, r := range f.Requests() {
 		for id := range pre {
 			if strings.Contains(r.Path, id) {
-				t.Errorf("request on a pre-existing resource: %s %s", r.Method, r.Path)
+				add("request on a pre-existing resource: %s %s", r.Method, r.Path)
 			}
 		}
 	}
 	if len(violations) > 0 {
-		t.Errorf("creates without their intent line first: %q", violations)
+		add("creates without their intent line first: %q", violations)
 	}
 	for _, line := range env.sum.Lines() {
 		for _, bad := range []string{m2FakeKey, "acme-corp", "someone@example.com", "198.51.100.77", "203.0.113."} {
 			if strings.Contains(line, bad) {
-				t.Errorf("summary leaks %q: %q", bad, line)
+				add("summary leaks %q: %q", bad, line)
 			}
 		}
 		if m2UUIDRE.MatchString(line) {
-			t.Errorf("summary has a UUID: %q", line)
+			add("summary has a UUID: %q", line)
 		}
 	}
 	raw, err := os.ReadFile(filepath.Join(env.cfg.LogDir(), env.raw.Name))
 	if err != nil || bytes.Contains(raw, []byte(m2FakeKey)) {
-		t.Errorf("raw log: read error %v, has the key %v", err, bytes.Contains(raw, []byte(m2FakeKey)))
+		add("raw log: read error %v, has the key %v", err, bytes.Contains(raw, []byte(m2FakeKey)))
 	}
+	return problems
 }
 
 // m2FakeSession1 runs session 1 against tenant in a subtest and audits it.
@@ -808,6 +971,155 @@ func TestM2_FakeListingLag(t *testing.T) {
 	m2FakeAudit(t, f, env)
 }
 
+// m2FakeSweepCleanup is the session cleanup of the sweep tests.
+func m2FakeSweepCleanup(ctx context.Context, env *m2Env, apply bool) *m2CleanupReport {
+	return m2RunCleanup(ctx, env.client, env.ledger, env.cfg.Dir,
+		m2CleanupOptions{Apply: apply, Session: m2FakeSession, VMWait: 200 * time.Millisecond, Poll: 10 * time.Millisecond},
+		func(string, ...any) {})
+}
+
+// The listing never shows a VM the plugin created, nor a detached public IP
+// of the ledger, while their IDs answer. The rechecks find nothing, so only
+// the ledger read by ID sees them: a dry run names them and touches
+// nothing, and the session cleanup deletes both and confirms them gone.
+func TestM2_FakeLedgerSweep(t *testing.T) {
+	f := m2InstallFake(t, m2FakeTenant())
+	env := m2FakeEnv(t, f, m2FakeSession)
+	label := m2SessionGroupLabel(m2FakeSession)
+	f.mu.Lock()
+	vm := f.newVM(m2FakeCreate{Name: "m2t-" + m2FakeSession + "-0e0e0e0e"}, []string{label, m2Label})
+	vm.hidden = m2FakeForever
+	vmIP := f.ipOfPort(vm.PortID)
+	earlier := f.newVM(m2FakeCreate{Name: "m2t-" + m2FakeSession + "-0f0f0f0f"}, []string{label, m2Label})
+	leaked := f.ipOfPort(earlier.PortID)
+	earlier.Gone, leaked.PortID, leaked.hidden = true, "", true
+	f.mu.Unlock()
+	if err := errors.Join(
+		env.ledger.PluginCreate("m2t-"+m2FakeSession, 2),
+		env.ledger.CreatedAt(m2TypeVM, vm.Name, vm.ID, 0, vm.CreatedAt),
+		env.ledger.CreatedAt(m2TypeVM, earlier.Name, earlier.ID, 0, earlier.CreatedAt),
+		env.ledger.Address(earlier.Name, leaked.ID, leaked.IP),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	dry := m2FakeSweepCleanup(t.Context(), env, false)
+	for _, r := range f.Requests() {
+		if r.Method != http.MethodGet {
+			t.Errorf("a dry run sent %s %s", r.Method, r.Path)
+		}
+	}
+	if got, want := dry.UnconfirmedNames, []string{"vm " + vm.Name + ": dry run", "public_ip " + earlier.Name + ": dry run"}; !slices.Equal(got, want) {
+		t.Errorf("dry run unconfirmed = %q, want %q", got, want)
+	}
+	if dry.Left() != 2 {
+		t.Errorf("dry run left %d, want 2", dry.Left())
+	}
+
+	rep := m2FakeSweepCleanup(t.Context(), env, true)
+	if len(rep.Errs) > 0 || rep.Left() != 0 || len(rep.UnconfirmedNames) > 0 {
+		t.Errorf("cleanup: errors %v, left %d, unconfirmed %q", rep.Errs, rep.Left(), rep.UnconfirmedNames)
+	}
+	f.mu.Lock()
+	gone := map[string]bool{"hidden vm": vm.Gone, "its public ip": vmIP.Gone, "hidden detached ip": leaked.Gone}
+	f.mu.Unlock()
+	for what, g := range gone {
+		if !g {
+			t.Errorf("%s was not deleted", what)
+		}
+	}
+	if c := rep.count(m2TypeVM); c.Checked != 2 || c.Gone != 1 || c.Deleted != 1 {
+		t.Errorf("vm counts = %+v; want 2 read by ID, 1 found gone, 1 deleted", *c)
+	}
+	if c := rep.count(m2TypePublicIP); c.Checked != 2 || c.Gone != 1 || c.Deleted != 1 {
+		t.Errorf("public ip counts = %+v; want 2 read by ID (the VM's, recorded before its delete, and the detached one), 1 gone, 1 deleted", *c)
+	}
+	idx, err := m2ReadLedgerFiles(env.cfg.LedgerPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, typ := range []string{m2TypeVM, m2TypePublicIP} {
+		for _, r := range idx.Records(typ) {
+			if !r.Deleted {
+				t.Errorf("%s %s has no deletion line after the cleanup", typ, r.Name)
+			}
+		}
+	}
+	m2FakeAudit(t, f, env)
+}
+
+// What the session cleanup cannot confirm gone counts as left, each one by
+// name, and fails the armed cleanup: a VM that refuses its delete, a ledger
+// ID that now names a VM without the m2t- prefix, which is never touched,
+// and a record of another region, which this client cannot read.
+func TestM2_FakeLedgerSweepUnconfirmed(t *testing.T) {
+	f := m2InstallFake(t, m2FakeTenant())
+	env := m2FakeEnv(t, f, m2FakeSession)
+	f.mu.Lock()
+	stuck := f.newPrivateVM("m2t-"+m2FakeSession+"-1a1a1a1a", nil)
+	stuck.hidden, stuck.undeletable = m2FakeForever, true
+	renamed := f.newPrivateVM("web-3", nil)
+	f.mu.Unlock()
+	const otherRegionID = "00000000-0000-4000-c000-999999999998"
+	at := time.Now().UTC()
+	if err := errors.Join(
+		env.ledger.CreatedAt(m2TypeVM, stuck.Name, stuck.ID, 0, at),
+		env.ledger.CreatedAt(m2TypeVM, "m2t-"+m2FakeSession+"-2b2b2b2b", renamed.ID, 0, at),
+		env.ledger.append(m2LedgerEntry{Event: m2EventCreated, Type: m2TypeVM, Name: "m2t-" + m2FakeSession + "-3c3c3c3c",
+			ID: otherRegionID, Region: RegionBRNE1, CreatedAt: &at}),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	tb := &m2RecordingTB{TB: t}
+	sum := &m2Summary{}
+	var rep *m2CleanupReport
+	m2ArmCleanupWith(tb, sum, time.Time{}, false, nil, func(ctx context.Context, _ time.Duration, _ func(string, ...any)) *m2CleanupReport {
+		rep = m2FakeSweepCleanup(ctx, env, true)
+		return rep
+	})
+	errs := tb.finish()
+	if rep.Left() != 3 || rep.count(m2TypeVM).Unconfirmed != 3 {
+		t.Errorf("left %d, vm counts %+v; want 3 left, 3 not confirmed", rep.Left(), *rep.count(m2TypeVM))
+	}
+	for _, want := range []string{
+		"vm m2t-" + m2FakeSession + "-1a1a1a1a: still exists",
+		"vm m2t-" + m2FakeSession + "-2b2b2b2b: its ID now names a VM without the m2t- prefix, not touched",
+		"vm m2t-" + m2FakeSession + "-3c3c3c3c: recorded in region br-ne1",
+	} {
+		if !slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, want) }) {
+			t.Errorf("the armed cleanup did not fail naming %q: %q", want, errs)
+		}
+	}
+	if !slices.ContainsFunc(errs, func(e string) bool { return strings.Contains(e, "left 3 resources") }) {
+		t.Errorf("the armed cleanup did not fail on what is left: %q", errs)
+	}
+	if !slices.ContainsFunc(sum.Lines(), func(l string) bool { return strings.Contains(l, "NOT CONFIRMED DELETED") }) {
+		t.Errorf("the summary does not name the unconfirmed records: %q", sum.Lines())
+	}
+	for _, r := range f.Requests() {
+		if strings.Contains(r.Path, otherRegionID) || (r.Method != http.MethodGet && strings.Contains(r.Path, renamed.ID)) {
+			t.Errorf("the cleanup sent %s %s", r.Method, r.Path)
+		}
+	}
+
+	// Once the VM accepts its delete, the cleanup removes it.
+	f.mu.Lock()
+	stuck.undeletable = false
+	f.mu.Unlock()
+	if rep := m2FakeSweepCleanup(t.Context(), env, true); rep.Left() != 2 {
+		t.Errorf("second cleanup left %d, want the 2 records it may not touch", rep.Left())
+	}
+	f.mu.Lock()
+	stuckGone, renamedGone := stuck.Gone, renamed.Gone
+	renamed.Gone = true // a human removes it in the console
+	f.mu.Unlock()
+	if !stuckGone || renamedGone {
+		t.Errorf("stuck VM deleted %v, renamed VM deleted %v; want true, false", stuckGone, renamedGone)
+	}
+	m2FakeAudit(t, f, env)
+}
+
 // A create is one POST, after its intent line. An ambiguous failure is
 // resolved by the unique exact name when the resource exists, and leaves
 // the intent open, named in the report, when it does not.
@@ -914,4 +1226,117 @@ func TestM2_FakeHalt(t *testing.T) {
 		}
 	}
 	m2FakeAudit(t, f, env)
+}
+
+// The ledger read by ID deletes a public IP only under the public IP rule.
+// A ledgered IP attached to a port, one whose ledger owner lacks the m2t-
+// prefix, and one at another address than the ledger's are never touched:
+// each is reported as not confirmed deleted, with why, and counts as left.
+func TestM2_FakeLedgerSweepIPRule(t *testing.T) {
+	f := m2InstallFake(t, m2FakeTenant())
+	env := m2FakeEnv(t, f, m2FakeSession)
+	f.mu.Lock()
+	// Not M2 VMs: the first holds the attached IP, the other two left their
+	// IPs detached.
+	host := f.newVM(m2FakeCreate{Name: "web-7"}, nil)
+	attached := f.ipOfPort(host.PortID)
+	left8 := f.newVM(m2FakeCreate{Name: "web-8"}, nil)
+	foreign := f.ipOfPort(left8.PortID)
+	left9 := f.newVM(m2FakeCreate{Name: "web-9"}, nil)
+	moved := f.ipOfPort(left9.PortID)
+	left8.Gone, foreign.PortID, left9.Gone, moved.PortID = true, "", true, ""
+	f.mu.Unlock()
+	owner := "m2t-" + m2FakeSession + "-4d4d4d4d"
+	if err := errors.Join(
+		env.ledger.Address(owner, attached.ID, attached.IP),
+		env.ledger.Address("web-8", foreign.ID, foreign.IP),
+		env.ledger.Address(owner, moved.ID, "203.0.113.250"),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	rep := m2FakeSweepCleanup(t.Context(), env, true)
+	if c := rep.count(m2TypePublicIP); c.Unconfirmed != 3 || c.Deleted != 0 || rep.Left() != 3 {
+		t.Errorf("public ip counts %+v, left %d; want 3 not confirmed, none deleted, 3 left", *c, rep.Left())
+	}
+	for _, want := range []string{
+		"public_ip " + owner + ": attached to a port, not touched",
+		"public_ip web-8: ledger owner without the m2t- prefix, not touched",
+		"public_ip " + owner + ": address differs from the ledger, not touched",
+	} {
+		if !slices.Contains(rep.UnconfirmedNames, want) {
+			t.Errorf("the report does not say %q: %q", want, rep.UnconfirmedNames)
+		}
+	}
+	for _, r := range f.Requests() {
+		if r.Method == http.MethodDelete {
+			t.Errorf("the cleanup sent %s %s", r.Method, r.Path)
+		}
+	}
+	f.mu.Lock()
+	for _, ip := range []*m2FakeIP{attached, foreign, moved} {
+		if ip.Gone {
+			t.Errorf("public IP %s was deleted", ip.ID)
+		}
+		ip.Gone = true // a human removes it in the console
+	}
+	host.Gone = true
+	f.mu.Unlock()
+	m2FakeAudit(t, f, env)
+}
+
+// m2CountingTransport fails every request and counts them: it stands for
+// the real network in the transport test.
+type m2CountingTransport struct{ n atomic.Int32 }
+
+func (c *m2CountingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	c.n.Add(1)
+	return nil, errors.New("counting transport: blocked")
+}
+
+// The helper client uses the transport it was given, whatever
+// http.DefaultTransport holds. A fake run refuses to start until the fake
+// is http.DefaultTransport, where the plugin's client takes it at Init; and
+// a real run refuses a fake there.
+func TestM2_FakeTransport(t *testing.T) {
+	network := &m2CountingTransport{}
+	prev := http.DefaultTransport
+	http.DefaultTransport = network
+	t.Cleanup(func() { http.DefaultTransport = prev })
+
+	f := m2FakeTenant()
+	f.rules = map[string][]map[string]any{}
+	if err := m2CheckFakeInstalled(f); err == nil {
+		t.Error("a fake run may start while the plugin's client would take the network")
+	}
+
+	t.Setenv(APIKeyEnv, m2FakeKey)
+	cfg, err := m2LoadConfig(func(k string) (string, bool) {
+		return map[string]string{"M2_SESSION": m2FakeSession}[k], k == "M2_SESSION"
+	},
+		t.TempDir(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := m2NewEnv(t, cfg, m2FakeKey, f)
+	if err := env.client.CheckCredentials(t.Context()); err != nil {
+		t.Fatalf("CheckCredentials through the fake = %v", err)
+	}
+	if n := network.n.Load(); n != 0 || len(f.Requests()) != 1 {
+		t.Errorf("the helper sent %d requests to http.DefaultTransport and %d to its own transport; want 0 and 1", n, len(f.Requests()))
+	}
+	if _, err := m2NewClient(m2FakeKey, cfg.Region, nil, env.raw, env.stats); err == nil {
+		t.Error("a helper client was built without a transport")
+	}
+
+	m2InstallFake(t, f)
+	if err := m2CheckFakeInstalled(f); err != nil {
+		t.Errorf("an installed fake was refused: %v", err)
+	}
+	if err := m2CheckRealTransport(http.DefaultTransport); err == nil {
+		t.Error("a real run may start against the fake tenant")
+	}
+	if err := m2CheckRealTransport(network); err != nil {
+		t.Errorf("a real transport was refused: %v", err)
+	}
 }
