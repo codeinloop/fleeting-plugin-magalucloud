@@ -1,0 +1,81 @@
+# Example GitLab Runner config.toml for fleeting-plugin-magalucloud.
+# Every value in <angle brackets> is a placeholder: replace it with your own.
+
+concurrent = 10
+
+[[runners]]
+  name = "magalu-autoscaler"
+  url = "https://gitlab.example.com"
+  token = "<runner-authentication-token>"
+  executor = "docker-autoscaler"
+
+  # Required for this plugin. Without it the runner does not health-check an
+  # instance before handing it a job, so a worker that was stopped or broke in
+  # the console can still receive a job.
+  [runners.feature_flags]
+    FF_USE_FLEETING_ACQUIRE_HEARTBEATS = true
+
+  [runners.docker]
+    image = "alpine:latest"
+
+  [runners.autoscaler]
+    plugin = "registry.gitlab.com/codeinloop/fleeting-plugin-magalucloud:<version-constraint>"
+    capacity_per_instance = 1
+    max_use_count = 1
+
+    # The effective cap is the smaller of this value and plugin_config.max_size.
+    # Set it explicitly (0 means unlimited) and keep it <= max_size.
+    max_instances = 5
+
+    # Replace a worker after this many consecutive failed heartbeats.
+    failure_threshold = 3
+
+    # Delete every worker when the runner shuts down.
+    delete_instances_on_shutdown = true
+
+    # Wait for cloud-init (for example the Docker install) before the first job.
+    # `cloud-init status` exits 2 when cloud-init finished with recoverable
+    # errors (for example deprecated keys). Accept 2: if this command fails the
+    # runner removes the instance, and a loop of create and delete costs money.
+    instance_ready_command = "cloud-init status --wait || [ $? -eq 2 ]"
+
+    # Beta (GitLab Runner feature). Keeps existing instances when the runner
+    # restarts. Without it the runner removes them on startup.
+    [runners.autoscaler.state_storage]
+      enabled = true
+
+    [runners.autoscaler.connector_config]
+      protocol = "ssh"                      # the only protocol supported
+      username = "<image-default-username>" # required, the plugin does not guess it
+      use_static_credentials = true
+      key_path = "/etc/gitlab-runner/ssh/<private-key-file>"
+      use_external_addr = false             # connect over the private IP
+
+    [runners.autoscaler.plugin_config]
+      name = "ci-workers"                   # unique per tenant
+      region = "br-se1"
+      # api_key = "<api-key>"               # or export MGC_API_KEY on the manager
+      machine_type = "<machine-type>"
+      image = "<image-name>"
+      ssh_key_name = "<registered-ssh-key-name>"
+      vpc_id = "<vpc-id>"
+      subnet_id = "<subnet-id>"
+      security_group_ids = ["<security-group-id>"]
+      # false needs a NAT gateway for IPv4 egress, or the workers cannot pull images.
+      associate_public_ip = false
+      user_data_file = "/etc/gitlab-runner/cloud-init.yaml"
+      labels = ["team-ci"]
+      max_size = 5
+      creation_timeout = "5m"
+
+    # Default: scale to zero, and keep a short idle time because billing is per second.
+    [[runners.autoscaler.policy]]
+      idle_count = 0
+      idle_time = "2m"
+
+    # Working hours: keep one warm worker.
+    [[runners.autoscaler.policy]]
+      periods = ["* 8-18 * * mon-fri"]
+      timezone = "America/Sao_Paulo"
+      idle_count = 1
+      idle_time = "5m"

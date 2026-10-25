@@ -12,7 +12,11 @@ License requires.
 
 This project also uses the GitLab fleeting library
 (https://gitlab.com/gitlab-org/fleeting/fleeting), which is licensed under the
-MIT License (Copyright (c) 2015-present GitLab B.V.). Once added, the Magalu
-Cloud Go SDK (https://github.com/MagaluCloud/mgc-sdk-go, Apache-2.0) will be
-used as a dependency. Third-party components remain under their original
+MIT License (Copyright (c) 2015-present GitLab B.V.).
+
+This project also uses the Magalu Cloud Go SDK (mgc-sdk-go,
+https://github.com/MagaluCloud/mgc-sdk-go), which is licensed under the
+Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). The
+SDK is used unmodified as a dependency, and binary distributions of this
+project include its code. Third-party components remain under their original
 licenses.
