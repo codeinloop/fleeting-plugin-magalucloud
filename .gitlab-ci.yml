@@ -1,0 +1,187 @@
+# Pipeline policy (spec D-019):
+#   - merge request and branch pipelines: vet, lint, test (race + coverage),
+#     build linux/amd64 and linux/arm64, and a verified dist/ layout. Nothing is
+#     pushed anywhere.
+#   - tag pipelines for vX.Y.Z only: OCI artifact, keyless signature, checksums
+#     and GitLab release. These jobs never run on branches or merge requests.
+# Runs on the GitLab.com SaaS shared runners: no runner tags are set.
+
+workflow:
+  rules:
+    # Merge request pipelines.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    # A branch with an open merge request is already covered above.
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages:
+  - check
+  - build
+  - package
+  - release
+
+variables:
+  GO_IMAGE: golang:1.26.0
+  GOLANGCI_LINT_IMAGE: golangci/golangci-lint:v2.12.2-alpine
+  RELEASE_IMAGE: registry.gitlab.com/gitlab-org/cli:v1.124.0
+  GOCOVER_COBERTURA_VERSION: v1.5.0
+  FLEETING_ARTIFACT_VERSION: v0.0.0-20261022043510-eacd6bf42717
+  COSIGN_VERSION: v2.6.5
+  GOTOOLCHAIN: local
+  GOPATH: $CI_PROJECT_DIR/.go
+  GOCACHE: $CI_PROJECT_DIR/.cache/go-build
+  GOFLAGS: -mod=readonly
+
+default:
+  image: $GO_IMAGE
+  cache:
+    key:
+      files:
+        - go.sum
+    paths:
+      - .go/pkg/mod/
+      - .cache/go-build/
+
+.release_tag_rules: &release_tag_rules
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+
+vet:
+  stage: check
+  script:
+    - go vet ./...
+
+lint:
+  stage: check
+  image: $GOLANGCI_LINT_IMAGE
+  script:
+    - golangci-lint run ./...
+
+test:
+  stage: check
+  variables:
+    # The race detector needs cgo; the golang image (Debian) ships gcc.
+    CGO_ENABLED: "1"
+  script:
+    - go test -race -count=1 -covermode=atomic -coverprofile=coverage.txt ./...
+    - go tool cover -func=coverage.txt
+    - go run github.com/boumenot/gocover-cobertura@${GOCOVER_COBERTURA_VERSION} < coverage.txt > coverage.xml
+  coverage: '/total:\s+\(statements\)\s+\d+.\d+%/'
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - coverage.txt
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+
+build:
+  stage: build
+  needs: []
+  variables:
+    CGO_ENABLED: "0"
+  parallel:
+    matrix:
+      - GOOS: linux
+        GOARCH: [amd64, arm64]
+  script:
+    - make "out/fleeting-plugin-magalucloud-${GOOS}-${GOARCH}"
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - out/
+
+# Assembles dist/<os>/<arch>/plugin, the layout fleeting-artifact reads, and
+# verifies it. It does not publish anything.
+package:
+  stage: package
+  needs:
+    - build
+  script:
+    - make dist
+    - bash ci/verify-dist.sh
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - dist/
+      - out/
+
+# Everything below runs only for release tags (vX.Y.Z).
+# Each release job needs vet, lint and test, so a failing check cannot publish.
+
+release-oci:
+  stage: release
+  <<: *release_tag_rules
+  needs:
+    - job: vet
+      artifacts: false
+    - job: lint
+      artifacts: false
+    - job: test
+      artifacts: false
+    - package
+  variables:
+    COSIGN_YES: "true"
+  id_tokens:
+    SIGSTORE_ID_TOKEN:
+      aud: sigstore
+  script:
+    - bash ci/release-oci.sh
+
+checksums:
+  stage: release
+  <<: *release_tag_rules
+  needs:
+    - job: vet
+      artifacts: false
+    - job: lint
+      artifacts: false
+    - job: test
+      artifacts: false
+    - package
+  variables:
+    COSIGN_YES: "true"
+  id_tokens:
+    SIGSTORE_ID_TOKEN:
+      aud: sigstore
+  script:
+    - bash ci/checksums-and-upload.sh
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - release/SHA256SUMS
+      - release/SHA256SUMS.bundle
+
+gitlab-release:
+  stage: release
+  image: $RELEASE_IMAGE
+  <<: *release_tag_rules
+  needs:
+    - job: checksums
+      artifacts: false
+    - job: release-oci
+      artifacts: false
+  script:
+    - echo "Creating release ${CI_COMMIT_TAG}"
+  release:
+    tag_name: $CI_COMMIT_TAG
+    name: $CI_COMMIT_TAG
+    description: "See CHANGELOG.md for the changes in ${CI_COMMIT_TAG}."
+    assets:
+      links:
+        - name: fleeting-plugin-magalucloud-linux-amd64
+          url: ${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/fleeting-plugin-magalucloud/${CI_COMMIT_TAG}/fleeting-plugin-magalucloud-linux-amd64
+          link_type: package
+        - name: fleeting-plugin-magalucloud-linux-arm64
+          url: ${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/fleeting-plugin-magalucloud/${CI_COMMIT_TAG}/fleeting-plugin-magalucloud-linux-arm64
+          link_type: package
+        - name: SHA256SUMS
+          url: ${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/fleeting-plugin-magalucloud/${CI_COMMIT_TAG}/SHA256SUMS
+          link_type: other
+        - name: SHA256SUMS.bundle
+          url: ${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/fleeting-plugin-magalucloud/${CI_COMMIT_TAG}/SHA256SUMS.bundle
+          link_type: other

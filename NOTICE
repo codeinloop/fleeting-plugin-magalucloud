@@ -1,0 +1,18 @@
+fleeting-plugin-magalucloud
+Copyright (c) 2026 Danilo Dorgam (codeinloop)
+
+This project is derived from fleeting-plugin-digitalocean, which is licensed
+under the MIT License:
+
+  Project:   https://gitlab.com/alexqrid/fleeting-plugin-digitalocean
+  Copyright: Copyright (c) 2024 alexqrid
+
+The original copyright notice is preserved in the LICENSE file, as the MIT
+License requires.
+
+This project also uses the GitLab fleeting library
+(https://gitlab.com/gitlab-org/fleeting/fleeting), which is licensed under the
+MIT License (Copyright (c) 2015-present GitLab B.V.). Once added, the Magalu
+Cloud Go SDK (https://github.com/MagaluCloud/mgc-sdk-go, Apache-2.0) will be
+used as a dependency. Third-party components remain under their original
+licenses.

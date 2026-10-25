@@ -1,0 +1,90 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  enable:
+    - asasalint
+    - asciicheck
+    - bidichk
+    - bodyclose
+    - contextcheck
+    - copyloopvar
+    - dupl
+    - durationcheck
+    - errcheck
+    - errchkjson
+    - errname
+    - errorlint
+    - exhaustive
+    - forbidigo
+    - gocheckcompilerdirectives
+    - gochecksumtype
+    - gocritic
+    - godot
+    - gosec
+    - gosmopolitan
+    - govet
+    - importas
+    - ineffassign
+    - loggercheck
+    - makezero
+    - misspell
+    - nilerr
+    - nilnesserr
+    - noctx
+    - prealloc
+    - reassign
+    - recvcheck
+    - revive
+    - rowserrcheck
+    - staticcheck
+    - unparam
+    - unused
+    - whitespace
+
+  settings:
+    exhaustive:
+      default-signifies-exhaustive: true
+
+    # Stdout is the go-plugin handshake pipe once the plugin is serving.
+    # Writing to it breaks the plugin: log through hclog instead.
+    forbidigo:
+      forbid:
+        - pattern: ^print(ln)?$
+          msg: stdout is the go-plugin handshake pipe, use the hclog logger
+        - pattern: ^fmt\.Print.*$
+          msg: stdout is the go-plugin handshake pipe, use the hclog logger
+        # Also catches fmt.Fprint*(os.Stdout, ...) and any other direct use.
+        - pattern: ^os\.Stdout$
+          msg: stdout is the go-plugin handshake pipe, use the hclog logger
+
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - std-error-handling
+    rules:
+      - linters:
+          - dupl
+          - errcheck
+          - gosec
+        path: _test\.go
+      - linters:
+          - revive
+        text: unused-parameter
+
+formatters:
+  enable:
+    - gci
+    - goimports
+  settings:
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(gitlab.com/codeinloop)
+  exclusions:
+    generated: lax

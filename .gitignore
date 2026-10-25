@@ -1,0 +1,25 @@
+# Build and release output
+/out/
+/dist/
+/tmp/
+coverage.txt
+coverage.xml
+coverage.tmp
+*.test
+*.out
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local secrets and state: never commit
+.env
+.env.*
+*.pem
+*.key
+*.tfstate*
+*.tfvars
+config.toml
