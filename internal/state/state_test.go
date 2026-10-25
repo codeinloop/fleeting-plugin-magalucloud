@@ -40,10 +40,11 @@ var (
 	resCreating = Result{State: provider.StateCreating}
 	resDeleting = Result{State: provider.StateDeleting}
 	resDeleted  = Result{State: provider.StateDeleted}
-	resCreErr   = Result{State: provider.StateTimeout, Action: ActionDelete, CreationError: true}
-	resTimedOut = Result{State: provider.StateTimeout, Action: ActionDelete, TimedOut: true}
-	resSelfWait = Result{State: provider.StateTimeout}
-	resReissue  = Result{State: provider.StateTimeout, Action: ActionReissueDelete}
+	// D-058: rules 2, 3 and 5 report deleting, never timeout.
+	resCreErr   = Result{State: provider.StateDeleting, Action: ActionDelete, CreationError: true}
+	resTimedOut = Result{State: provider.StateDeleting, Action: ActionDelete, TimedOut: true}
+	resSelfWait = Result{State: provider.StateDeleting}
+	resReissue  = Result{State: provider.StateDeleting, Action: ActionReissueDelete}
 )
 
 type mapCase struct {
@@ -326,6 +327,30 @@ func TestMapMissingCreatedAt(t *testing.T) {
 		{"non-zero within timeout", within("new", "creating"), resCreating},
 		{"non-zero timeout exceeded", expired("new", "creating"), resTimedOut},
 	})
+}
+
+// D-058: no combination of literals, age, created_at or self-deletion ever
+// maps to timeout.
+func TestMapNeverTimeout(t *testing.T) {
+	t.Parallel()
+	states := append(make([]string, 0, 2+len(knownStates)), "", "warming_up")
+	for st := range knownStates {
+		states = append(states, st)
+	}
+	statuses := append(make([]string, 0, 3+len(knownStatuses)), "", "warming_up", "creating_slowly")
+	for st := range knownStatuses {
+		statuses = append(statuses, st)
+	}
+	for _, st := range states {
+		for _, status := range statuses {
+			for _, in := range []Input{within(st, status), expired(st, status), noCreatedAt(st, status),
+				selfDeleted(within(st, status)), selfDeleted(expired(st, status))} {
+				if got := Map(in); got.State == provider.StateTimeout {
+					t.Errorf("Map(%+v) = timeout, D-058 forbids it", in)
+				}
+			}
+		}
+	}
 }
 
 func TestHealthy(t *testing.T) {

@@ -640,25 +640,36 @@ func TestHeartbeatTransientErrorIsHealthy(t *testing.T) {
 	}
 }
 
-// D-052: Heartbeat bounds itself; its own timeout is transient.
+// D-052: Heartbeat bounds itself; its own timeout is transient. The fake
+// gives up on its own after 2s, so a regression of the own timeout fails the
+// test instead of hanging it.
 func TestHeartbeatOwnTimeout(t *testing.T) {
 	f := &fake.API{}
 	id := f.AddInstanceIn(memberName, fake.StateRunning, fake.StatusCompleted, groupLabel)
 	g, buf := initGroupLogged(t, f)
 	g.heartbeatTimeout = 20 * time.Millisecond
+	errFakeGaveUp := errors.New("fake gave up waiting for the heartbeat deadline")
 	f.GetInstanceFunc = func(ctx context.Context, _ string) (*mgcclient.Instance, error) {
-		<-ctx.Done()
-		return nil, fmt.Errorf("getting instance: %w", ctx.Err())
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("getting instance: %w", ctx.Err())
+		case <-time.After(2 * time.Second):
+			return nil, errFakeGaveUp
+		}
 	}
 
 	start := time.Now()
 	if err := g.Heartbeat(context.Background(), id); err != nil {
 		t.Fatalf("Heartbeat on timeout = %v, want nil", err)
 	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Fatalf("Heartbeat took %s, want about 20ms", d)
+	if d := time.Since(start); d >= 2*time.Second {
+		t.Fatalf("Heartbeat took %s, want about 20ms: its own timeout did not fire", d)
 	}
-	if logs := buf.String(); !strings.Contains(logs, "[WARN]") || !strings.Contains(logs, "deadline exceeded") {
+	logs := buf.String()
+	if strings.Contains(logs, errFakeGaveUp.Error()) {
+		t.Fatalf("the fake gave up before the Heartbeat timeout fired:\n%s", logs)
+	}
+	if !strings.Contains(logs, "[WARN]") || !strings.Contains(logs, "deadline exceeded") {
 		t.Fatalf("no timeout warn in logs:\n%s", logs)
 	}
 }
@@ -685,8 +696,8 @@ func TestHeartbeatDefaultTimeout(t *testing.T) {
 	}
 }
 
-// The runner ignores a bare context.Canceled, so a cancellation by the
-// caller is returned, never turned into nil.
+// A cancellation by the caller is returned as the bare context.Canceled,
+// never turned into nil: it is no evidence of a healthy VM.
 func TestHeartbeatCallerCanceled(t *testing.T) {
 	f := &fake.API{}
 	id := f.AddInstanceIn(memberName, fake.StateRunning, fake.StatusCompleted, groupLabel)
@@ -697,7 +708,7 @@ func TestHeartbeatCallerCanceled(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := g.Heartbeat(ctx, id); err != context.Canceled { //nolint:errorlint // the runner compares with ==.
+	if err := g.Heartbeat(ctx, id); err != context.Canceled { //nolint:errorlint // asserts the bare sentinel, not a wrapped one.
 		t.Fatalf("Heartbeat() = %v, want bare context.Canceled", err)
 	}
 
@@ -820,7 +831,8 @@ func TestShutdownDeletesNothing(t *testing.T) {
 	}
 }
 
-func TestStubsReturnNotImplemented(t *testing.T) {
+// Update, Increase and Decrease refuse to run before a successful Init.
+func TestLifecycleBeforeInit(t *testing.T) {
 	g := &InstanceGroup{}
 	ctx := context.Background()
 
@@ -828,14 +840,16 @@ func TestStubsReturnNotImplemented(t *testing.T) {
 		name string
 		call func() error
 	}{
-		{"update", func() error { return g.Update(ctx, func(string, provider.State) {}) }},
+		{"update", func() error {
+			return g.Update(ctx, func(string, provider.State) { t.Error("fn called before Init") })
+		}},
 		{"increase", func() error { _, err := g.Increase(ctx, 1); return err }},
 		{"decrease", func() error { _, err := g.Decrease(ctx, []string{"a"}); return err }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := tt.call(); !errors.Is(err, errNotImplemented) {
-				t.Fatalf("err = %v, want errNotImplemented", err)
+			if err := tt.call(); !errors.Is(err, errNotInitialized) {
+				t.Fatalf("err = %v, want errNotInitialized", err)
 			}
 		})
 	}

@@ -36,14 +36,8 @@ const defaultHeartbeatTimeout = 30 * time.Second
 // redactedGroup is how an InstanceGroup renders through fmt (AC-008, D-037).
 const redactedGroup = "magalucloud.InstanceGroup{" + redactedMarker + "}"
 
-var (
-	// errNotImplemented is returned by the methods that are still stubs.
-	errNotImplemented = errors.New("not implemented")
-
-	// errNotInitialized is returned when a method runs before a successful
-	// Init.
-	errNotInitialized = errors.New("instance group is not initialized")
-)
+// errNotInitialized is returned when a method runs before a successful Init.
+var errNotInitialized = errors.New("instance group is not initialized")
 
 var _ provider.InstanceGroup = (*InstanceGroup)(nil)
 
@@ -83,6 +77,15 @@ type InstanceGroup struct {
 	resolveDeps ResolveDeps
 	// heartbeatTimeout overrides defaultHeartbeatTimeout in tests (D-052).
 	heartbeatTimeout time.Duration
+
+	// tracker holds the plugin's own actions across calls: the self-deletion
+	// set (D-024 rule 2) and the public IPs pending the D-023/D-054 check.
+	// It is a pointer so that the fmt methods, which copy the group, never
+	// copy its mutex. Init creates it once and a later Init keeps it.
+	tracker *tracker
+	// now is the clock used by Update for creation_timeout (REQ-009). Nil
+	// means time.Now; tests inject a fixed clock.
+	now func() time.Time
 }
 
 // Format implements fmt.Formatter: every verb renders a redacted marker
@@ -167,6 +170,9 @@ func (g *InstanceGroup) Init(ctx context.Context, logger hclog.Logger, settings 
 
 	connector := settings.ConnectorConfig
 	g.cfg, g.client, g.logger = cfg, client, log
+	if g.tracker == nil {
+		g.tracker = newTracker()
+	}
 	g.connector = func() provider.ConnectorConfig { return connector }
 
 	return provider.ProviderInfo{
@@ -257,8 +263,8 @@ func listMembers(ctx context.Context, client mgcclient.API, cfg *ResolvedConfig)
 	return members, nil
 }
 
-// groupInstances returns the VMs of this group (REQ-003, SEC-003). Update
-// (M1-06) reuses it.
+// groupInstances returns the VMs of this group (REQ-003, SEC-003), as Update
+// lists them.
 func (g *InstanceGroup) groupInstances(ctx context.Context) ([]mgcclient.Instance, error) {
 	if g.client == nil || g.cfg == nil {
 		return nil, errNotInitialized
@@ -290,21 +296,6 @@ type notMemberError struct {
 
 func (e *notMemberError) Error() string {
 	return fmt.Sprintf("instance %s is not a member of group %q", e.id, e.group)
-}
-
-// Update reports the state of every instance.
-func (g *InstanceGroup) Update(_ context.Context, _ func(instance string, state provider.State)) error {
-	return errNotImplemented
-}
-
-// Increase creates n instances.
-func (g *InstanceGroup) Increase(_ context.Context, _ int) (int, error) {
-	return 0, errNotImplemented
-}
-
-// Decrease deletes the given instances.
-func (g *InstanceGroup) Decrease(_ context.Context, _ []string) ([]string, error) {
-	return nil, errNotImplemented
 }
 
 // ConnectInfo returns how to reach a group VM: the connector_config with the
@@ -352,9 +343,13 @@ func (g *InstanceGroup) ConnectInfo(ctx context.Context, id string) (provider.Co
 // The runner counts any Heartbeat error toward failure_threshold (QST-016),
 // so a transient API or transport error (5xx, 429, network, the
 // Heartbeat's own timeout), already retried by the client, returns nil with
-// a warning. A cancellation by the caller returns context.Canceled, which
-// the runner ignores. Each call is bounded by its own timeout, because the
-// runner applies none (D-052).
+// a warning. A cancellation by the caller returns the bare context.Canceled
+// rather than nil, so that a cancelled check is never reported as healthy.
+// The runner's own "== context.Canceled" test only matches the error of its
+// own context: across the plugin boundary gRPC turns the handler's context
+// error into a status, so the sentinel identity does not survive and
+// returning it is merely harmless. Each call is bounded by its own timeout,
+// because the runner applies none (D-052).
 func (g *InstanceGroup) Heartbeat(ctx context.Context, id string) error {
 	if g.client == nil || g.cfg == nil {
 		return errNotInitialized
@@ -374,7 +369,8 @@ func (g *InstanceGroup) Heartbeat(ctx context.Context, id string) error {
 	case errors.As(err, &notMember):
 		return fmt.Errorf("%w: %s", provider.ErrInstanceUnhealthy, notMember.Error())
 	case err != nil && errors.Is(ctx.Err(), context.Canceled):
-		// The runner compares with ==, so return the bare sentinel.
+		// The caller gave up: not evidence of a healthy VM. The bare
+		// sentinel is harmless; gRPC turns it into a status anyway.
 		return context.Canceled
 	case err != nil:
 		g.logger.Warn("heartbeat could not read the instance, reporting it healthy (D-052)",

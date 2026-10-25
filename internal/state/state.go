@@ -173,6 +173,12 @@ type Result struct {
 
 // Map applies the D-024 precedence, top to bottom, to one VM. A VM missing
 // from the listing is not mapped here: the provisioner treats it as deleted.
+//
+// D-058 replaces timeout with deleting in rules 2, 3 and 5: Map never
+// returns provider.StateTimeout. The provisioner drops an unknown instance
+// reported as timeout without consuming its pending request
+// (provisioner.go:297-301), which would leak capacity; an unknown instance
+// in deleting consumes it (:303-323) and is pruned once gone (:572-591).
 func Map(in Input) Result {
 	r := Result{Unknown: isUnknown(in.State, in.Status)}
 
@@ -181,12 +187,13 @@ func Map(in Input) Result {
 	case in.State == stateDeleted || in.Status == statusDeleted:
 		r.State = provider.StateDeleted
 
-	// Rule 2: the plugin already deleted this VM. Keep reporting timeout so
-	// the provisioner discards it without calling Decrease; re-issue the
-	// delete when status is not deleting_pending, deleting or deleted
-	// (deleted never gets here: rule 1 took it).
+	// Rule 2: the plugin already deleted this VM. Report deleting, so the
+	// provisioner neither calls Decrease (provisioner.go:400-409) nor keeps
+	// a phantom pending request (D-058); re-issue the delete when status is
+	// not deleting_pending, deleting or deleted (deleted never gets here:
+	// rule 1 took it).
 	case in.SelfDeleted:
-		r.State = provider.StateTimeout
+		r.State = provider.StateDeleting
 		if !isDeleting(in.Status) {
 			r.Action = ActionReissueDelete
 		}
@@ -194,7 +201,7 @@ func Map(in Input) Result {
 	// Rule 3: creation error, e.g. creating_error_quota_vcpu or
 	// creating_network_error.
 	case isCreationError(in.Status):
-		r.State = provider.StateTimeout
+		r.State = provider.StateDeleting
 		r.Action = ActionDelete
 		r.CreationError = true
 
@@ -210,7 +217,7 @@ func Map(in Input) Result {
 			r.State = provider.StateCreating
 			r.MissingCreatedAt = true
 		case in.Now.Sub(in.CreatedAt) > in.CreationTimeout:
-			r.State = provider.StateTimeout
+			r.State = provider.StateDeleting
 			r.Action = ActionDelete
 			r.TimedOut = true
 		default:
