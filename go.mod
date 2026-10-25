@@ -3,8 +3,10 @@ module gitlab.com/codeinloop/fleeting-plugin-magalucloud
 go 1.26.0
 
 require (
+	github.com/MagaluCloud/mgc-sdk-go v1.21.1
 	github.com/hashicorp/go-hclog v1.6.3
 	gitlab.com/gitlab-org/fleeting/fleeting v0.0.0-20261022072814-aac25dbcef04
+	golang.org/x/time v0.16.0
 )
 
 require (
@@ -22,4 +24,5 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260706201446-f0a921348800 // indirect
 	google.golang.org/grpc v1.84.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
+	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
