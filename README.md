@@ -6,7 +6,7 @@ A [fleeting](https://gitlab.com/gitlab-org/fleeting/fleeting) plugin that lets G
 
 A small runner manager VM stays on all the time. The worker VMs exist only while there are jobs, or during the idle window you configure. Magalu bills VMs per second, so the cost follows the real usage.
 
-> **Status: pre-release.** There is no published release yet, so the install command below does not work today. Expect changes.
+> **Status: early releases (0.x).** Releases, with their notes, are on the [Releases page](https://gitlab.com/codeinloop/fleeting-plugin-magalucloud/-/releases). Expect changes while the version is 0.x.
 >
 > **Support is best-effort.** There is no SLA. Issues and merge requests are handled when the maintainer can.
 
@@ -48,7 +48,7 @@ Reference it in `[runners.autoscaler]` with a version constraint:
   plugin = "registry.gitlab.com/codeinloop/fleeting-plugin-magalucloud:<version-constraint>"
 ```
 
-Then run `gitlab-runner fleeting install`. This only works once a release exists. Until then, `<version-constraint>` is a placeholder.
+Then run `gitlab-runner fleeting install`. `<version-constraint>` is a version such as `0.1`, the latest 0.1.x, or `0.1.0`, exactly that one. The versions are listed on the [Releases page](https://gitlab.com/codeinloop/fleeting-plugin-magalucloud/-/releases).
 
 ## Configuration
 

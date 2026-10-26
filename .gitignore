@@ -24,3 +24,6 @@ Thumbs.db
 *.tfvars
 config.toml
 !docs/examples/config.toml
+
+# semantic-release toolchain installed by npm ci
+/ci/release/node_modules/
