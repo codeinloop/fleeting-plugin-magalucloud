@@ -23,8 +23,11 @@ AI-assisted software development:
 
 ## Conventions
 
-- Code, identifiers, comments, log messages and error messages are written in
-  English. The README is bilingual (English and Portuguese).
+- Code, identifiers, log messages and error messages are written in English.
+  The README is bilingual (English and Portuguese).
+- The code has no comments. Names and tests carry the intent. Only the
+  directives that tools read are allowed, such as `//go:build` and
+  `//nolint:<linters>` (without a trailing explanation).
 - Commits follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
   The commit messages decide the next version (see [Releases](#releases)).
 - Versions follow [SemVer](https://semver.org/). Release tags look like `v1.2.3`
@@ -64,7 +67,10 @@ To get CI on a branch before it is ready for review, open a draft merge request,
 or start a pipeline for the branch with **Build > Pipelines > New pipeline**.
 Pipelines started from the UI and scheduled pipelines run on any ref. Pipelines
 started through the API or with a trigger token run only for tags; on branches
-they are filtered out.
+they are filtered out. The exception is
+`POST /projects/:id/merge_requests/:iid/pipelines`: it creates a merge request
+pipeline, the same kind that **Run pipeline** in a merge request starts, and
+that pipeline runs like any other.
 
 This policy depends on these project settings:
 
@@ -89,26 +95,35 @@ does not run a pipeline on the result. Run the checks on `main` again in
 ### Stacked merge requests
 
 When a base merge request merges, GitLab retargets the merge requests that
-depend on it and clears their head pipeline. With fast-forward merges and no
-automatic rebase, rebase the dependent merge request: the rebase pushes a new
-SHA and starts a new merge request pipeline. Merge it only after that pipeline
-passes.
+depend on it to `main`. A fast-forward merge needs each of them rebased onto
+`main` first. The rebase pushes a new SHA, which starts a new merge request
+pipeline: merge only after that pipeline passes. If the base merge request was
+squashed, its original commits are not on `main`, so drop them while
+rebasing, for example with `git rebase --onto origin/main <old base tip>`.
 
 ### Merge requests from forks
 
 A merge request pipeline from a fork runs in the fork project and, as the
-[GitLab documentation](https://docs.gitlab.com/ci/pipelines/merge_request_pipelines/#run-pipelines-in-the-parent-project)
+[GitLab documentation](https://docs.gitlab.com/ci/pipelines/merge_request_pipelines/#use-with-forked-projects)
 puts it, "uses the fork project's CI/CD configuration, resources, and project
 CI/CD variables". It can be green without running what this project runs.
 
 Before merging a merge request from a fork, a Maintainer reviews the changes,
 including any change to `.gitlab-ci.yml` and `ci/`, and then runs a pipeline
 for it in this project: in the merge request, open the **Pipelines** tab,
-select **Run pipeline** and accept the warning. That pipeline "uses the CI/CD
-configuration present in the fork project's branch" but "the parent project's
-CI/CD settings, resources, and project CI/CD variables". The documentation
-warns that "fork merge requests can contain malicious code that tries to steal
-secrets in the parent project", so review first and run second.
+select **Run pipeline** and accept the warning. That pipeline, as described in
+[Run pipelines in the parent project](https://docs.gitlab.com/ci/pipelines/merge_request_pipelines/#run-pipelines-in-the-parent-project),
+"uses the CI/CD configuration present in the fork project's branch" but "the
+parent project's CI/CD settings, resources, and project CI/CD variables". The
+documentation warns that "fork merge requests can contain malicious code that
+tries to steal secrets in the parent project", so review first and run second.
+Starting the pipeline through the API or with the `/rebase` quick action shows
+no warning, so the review comes first in every case.
+
+A merge request from a fork is merged only if its latest pipeline ran in this
+project. Any new push to the fork starts a new pipeline in the fork, which
+becomes the latest one, so review the new changes and run the pipeline in this
+project again before merging.
 
 ## Releases
 
