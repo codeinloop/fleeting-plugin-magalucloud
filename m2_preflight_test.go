@@ -20,11 +20,6 @@ import (
 	"gitlab.com/codeinloop/fleeting-plugin-magalucloud/internal/mgcclient"
 )
 
-// TestM2_T00_Preflight checks, with read-only GETs and at no cost, that the
-// session can start: the API key works, the machine type and image literals
-// exist in the region, the SSH key is registered, both regional base URLs
-// answer, the plugin's own Init passes, and nothing named m2t- is left from
-// an earlier session.
 func TestM2_T00_Preflight(t *testing.T) {
 	env := m2Setup(t)
 	cfg := env.cfg
@@ -63,8 +58,6 @@ func TestM2_T00_Preflight(t *testing.T) {
 	m2PreflightLeftovers(t, env)
 }
 
-// m2PreflightMachineType checks the machine type literal and lists the BV
-// types, which size the quota test.
 func m2PreflightMachineType(t *testing.T, env *m2Env) {
 	t.Helper()
 	types, err := env.client.ListInstanceTypes(t.Context())
@@ -88,15 +81,12 @@ func m2PreflightMachineType(t *testing.T, env *m2Env) {
 	}
 	mt := types[i]
 	env.sum.Addf("machine type %s: found, vcpus %d, ram %d, disk %d, status %q", mt.Name, mt.VCPUs, mt.RAM, mt.Disk, mt.Status)
-	// The default name promises 1 vCPU and a 10 GB disk; the RAM unit of the
-	// API is not documented, so RAM is only reported.
+
 	if mt.Name == m2DefaultMachineType && (mt.VCPUs != 1 || mt.Disk != 10) {
 		m2Errorf(t, "machine type %s has %d vcpus and disk %d, want 1 and 10", mt.Name, mt.VCPUs, mt.Disk)
 	}
 }
 
-// m2PreflightImage checks the image literal among the public images, then
-// the custom ones, as the plugin's Init does.
 func m2PreflightImage(t *testing.T, env *m2Env) {
 	t.Helper()
 	ctx := t.Context()
@@ -133,9 +123,6 @@ func m2PreflightImage(t *testing.T, env *m2Env) {
 	m2Errorf(t, "image %q not found among %d public and %d custom images", env.cfg.Image, len(images), len(custom))
 }
 
-// m2PreflightSSHKey looks for M2_SSH_KEY_NAME. The SSH key API needs its own
-// scope, which an API key may not be able to get; a 401 or 403 is reported
-// as a data point, not as a failure, as the plugin's Init only warns.
 func m2PreflightSSHKey(t *testing.T, env *m2Env) {
 	t.Helper()
 	keys, err := env.client.ListSSHKeys(t.Context())
@@ -152,10 +139,6 @@ func m2PreflightSSHKey(t *testing.T, env *m2Env) {
 	}
 }
 
-// m2PreflightPluginInit runs the plugin's Init in-process in both regions,
-// with the plugin config the official harness will get: no api_key, so the
-// plugin reads MGC_API_KEY. Init is read-only. It must pass in the
-// configured region; the other one is reported.
 func m2PreflightPluginInit(t *testing.T, env *m2Env) {
 	t.Helper()
 	settings := provider.Settings{ConnectorConfig: provider.ConnectorConfig{Username: env.cfg.Username}}
@@ -189,11 +172,6 @@ func m2PreflightPluginInit(t *testing.T, env *m2Env) {
 	}
 }
 
-// m2PluginError renders a plugin error for the test output. Every API error
-// in it, including each one of an errors.Join such as Increase returns,
-// keeps only its status and slug: its message is copied from the response
-// body and may name the tenant, which no pattern can catch. The full error
-// is in the raw log.
 func m2PluginError(err error) string {
 	msg := err.Error()
 	for _, apiErr := range m2APIErrors(err) {
@@ -203,24 +181,21 @@ func m2PluginError(err error) string {
 		}
 		msg = strings.ReplaceAll(msg, apiErr.Error(), reduced)
 		if apiErr.Message != "" {
-			// Whatever wrapping renders the message differently.
 			msg = strings.ReplaceAll(msg, apiErr.Message, "[message dropped]")
 		}
 	}
 	return msg
 }
 
-// m2APIErrors returns every *mgcclient.APIError in the tree of err, through
-// both single and joined wrapping.
 func m2APIErrors(err error) []*mgcclient.APIError {
 	if err == nil {
 		return nil
 	}
 	var out []*mgcclient.APIError
-	if apiErr, ok := err.(*mgcclient.APIError); ok { //nolint:errorlint // Walks the tree node by node.
+	if apiErr, ok := err.(*mgcclient.APIError); ok { //nolint:errorlint
 		out = append(out, apiErr)
 	}
-	switch w := err.(type) { //nolint:errorlint // Walks the tree node by node.
+	switch w := err.(type) { //nolint:errorlint
 	case interface{ Unwrap() []error }:
 		for _, e := range w.Unwrap() {
 			out = append(out, m2APIErrors(e)...)
@@ -231,8 +206,6 @@ func m2APIErrors(err error) []*mgcclient.APIError {
 	return out
 }
 
-// m2PreflightLeftovers counts what an earlier session left. Only counts are
-// printed.
 func m2PreflightLeftovers(t *testing.T, env *m2Env) {
 	t.Helper()
 	idx, err := m2ReadLedgers(env.cfg.Dir)

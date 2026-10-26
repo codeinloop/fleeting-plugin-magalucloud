@@ -13,42 +13,18 @@ import (
 	"time"
 )
 
-// T04b: the label formats the API accepts on a VM, one probe label per
-// create. Session 1's T04 sent every format in one create and got a 422
-// with slug "generic", for the whole set and for each set with one format
-// left out: at least two formats are refused, and it cannot tell which.
-//
-// It matters for the plugin: a group name may have 48 characters, so the
-// group label fleeting-group-<name> may have 63. If the API refused that,
-// the plugin would fail at create time instead of at Init.
-//
-// Every probe sends the base labels (the session group label and m2-test)
-// and one probe label. A refusal says something about the probe label only
-// if the base labels, and the base labels with one more plain label, are
-// accepted: two control creates check that first, and the run stops,
-// inconclusive, if either is refused.
-
-// The probe labels: formats, then lowercase [a-z0-9-] labels of these
-// lengths. The exact maximum length is then searched between the longest
-// accepted and the shortest refused one.
 var (
 	m2T04bFormats = [...]string{"k=v", "a:b", "x/y", "a.b", "a_b", "M2-Case", "ação"}
 	m2T04bLengths = [...]int{32, 48, 56, 60, 63, 64}
 )
 
-// m2T04bPlainLabel is the short plain label of the second control.
 const m2T04bPlainLabel = "plain"
 
-// T04b bounds. Each create waits for its answer, then for its VM to run,
-// then for its delete to answer 404, so that at most one probe VM is alive
-// at a time.
 const (
-	// m2T04bControls are the control creates made before any probe.
 	m2T04bControls = 2
-	// m2T04bMaxSearch bounds the creates of the length search: the widest
-	// gap, below 32, takes 5.
+
 	m2T04bMaxSearch = 5
-	// m2T04bCreates caps the creates of a run, controls included.
+
 	m2T04bCreates     = m2T04bControls + len(m2T04bFormats) + len(m2T04bLengths) + m2T04bMaxSearch
 	m2T04bSetupWait   = 3 * time.Minute
 	m2T04bCreateWait  = 2 * time.Minute
@@ -57,73 +33,51 @@ const (
 	m2T04bMargin      = 15 * time.Minute
 )
 
-// m2T04bWorstCase is the setup plus every create at its bounds.
 const m2T04bWorstCase = m2T04bSetupWait + time.Duration(m2T04bCreates)*(m2T04bCreateWait+m2T04bRunningWait+m2T04bDeleteWait)
 
-// m2T04bNeed is the least time to the -timeout deadline that T04b starts
-// with; m2T04bRunningFor and m2T04bDeleteFor bound its waits. The fake
-// tenant changes them.
 var (
 	m2T04bNeed       = m2T04bWorstCase + m2T04bMargin
 	m2T04bRunningFor = m2T04bRunningWait
 	m2T04bDeleteFor  = m2T04bDeleteWait
 )
 
-// m2GroupLabelMax is the longest group label the plugin builds:
-// fleeting-group- and a 48-character name.
 const m2GroupLabelMax = len(GroupLabelPrefix) + 48
 
-// TestM2_T04b_LabelFormats runs T04b on the real API, with its own
-// session claim, ledger, armed cleanup and halt:
-//
-//	M2_CONFIRM=yes M2_SSH_KEY_NAME=<key> go test -tags integration \
-//	  -run '^TestM2_T04b_LabelFormats$' -count=1 -p 1 -timeout 200m -v .
-//
-// with MGC_API_KEY in the environment and M2_SESSION unset.
 func TestM2_T04b_LabelFormats(t *testing.T) {
 	m2RunT04b(t, m2Setup(t))
 }
 
-// m2LabelProbe is the outcome of one probe label.
 type m2LabelProbe struct {
-	// Display names the label in the summary.
 	Display string
-	// Length is set for the length probes.
+
 	Length int
-	// Verdict is accepted, refused, or why it is neither.
+
 	Verdict string
-	// Status and Slug are the refusal's.
+
 	Status int
 	Slug   string
-	// AsSent reports the labels read back equal to the ones sent; Returned
-	// says how they came back.
+
 	AsSent   bool
 	Returned string
-	// Final is the VM's state/status when its labels were read.
+
 	Final string
 }
 
-// m2T04b is the state of one T04b run.
 type m2T04b struct {
 	env *m2Env
-	// base are the labels of every probe: the session group label and
-	// m2-test.
+
 	base []string
-	// controls are the outcomes of the control creates, results the ones of
-	// the probe labels.
+
 	controls []*m2LabelProbe
 	results  []*m2LabelProbe
 	creates  int
 	deleted  int
-	// controlFailed names the control that was not accepted, if one was not.
+
 	controlFailed string
-	// searchNote says why the length search did not run, if it did not.
+
 	searchNote string
 }
 
-// m2LengthLabel is a lowercase [a-z0-9-] label of exactly n characters,
-// for any n from 1, that neither starts nor ends with a hyphen: x's, after
-// an m2- prefix once there is room for one.
 func m2LengthLabel(n int) string {
 	if n < 4 {
 		return strings.Repeat("x", max(n, 0))
@@ -131,9 +85,6 @@ func m2LengthLabel(n int) string {
 	return m2Label[:3] + strings.Repeat("x", n-3)
 }
 
-// m2RunT04b is TestM2_T04b_LabelFormats after its guards, so that tests can
-// drive it against a fake tenant. Before anything is armed or created it
-// checks the deadline and the machine type, and claims the session.
 func m2RunT04b(t *testing.T, env *m2Env) {
 	deadline, hasDeadline := t.Deadline()
 	if err := m2CheckDeadline(time.Now(), deadline, hasDeadline, m2T04bNeed, "T04b"); err != nil {
@@ -152,15 +103,12 @@ func m2RunT04b(t *testing.T, env *m2Env) {
 		m2Fatalf(t, "claiming the session, nothing armed or created: %v", err)
 	}
 	p := &m2T04b{env: env, base: []string{m2SessionGroupLabel(env.cfg.Session), m2Label}}
-	// Registered before the cleanup, so it runs after it and counts its
-	// deletions too.
+
 	t.Cleanup(p.reportUsage)
 	m2ArmCleanup(t, env)
 	t.Run("Probes", p.run)
 }
 
-// run checks the controls, then probes the formats and the lengths, then
-// searches the maximum length, one create at a time, and reports.
 func (p *m2T04b) run(t *testing.T) {
 	defer p.report()
 	if !p.checkControls(t) {
@@ -179,11 +127,6 @@ func (p *m2T04b) run(t *testing.T) {
 	p.search(t)
 }
 
-// bounds returns the longest accepted and the shortest refused label
-// length (0 when none was refused), counting the group label of every
-// accepted create, controls included, as accepted. It reports false when a
-// length is refused that is not longer than an accepted one: then length is
-// not what the API refuses, and there is nothing to search.
 func (p *m2T04b) bounds() (lo, hi int, ok bool) {
 	if slices.ContainsFunc(p.controls, func(r *m2LabelProbe) bool { return r.Verdict == "accepted" }) {
 		lo = len(p.base[0])
@@ -200,8 +143,6 @@ func (p *m2T04b) bounds() (lo, hi int, ok bool) {
 	return lo, hi, hi == 0 || lo < hi
 }
 
-// search narrows the maximum accepted length by bisection, within
-// m2T04bMaxSearch creates.
 func (p *m2T04b) search(t *testing.T) {
 	lo, hi, ok := p.bounds()
 	if !ok {
@@ -229,11 +170,6 @@ func (p *m2T04b) search(t *testing.T) {
 	}
 }
 
-// checkControls makes the two control creates: the base labels alone, then
-// the base labels and a short plain label. If either is not accepted, a
-// refusal of a probe would say nothing about its probe label: the run stops
-// there, inconclusive, and fails. An accepted control VM is deleted like a
-// probe's.
 func (p *m2T04b) checkControls(t *testing.T) bool {
 	for _, c := range []struct {
 		display string
@@ -255,17 +191,10 @@ func (p *m2T04b) checkControls(t *testing.T) bool {
 	return true
 }
 
-// probe makes one create with the base labels and label, recorded among the
-// results.
 func (p *m2T04b) probe(t *testing.T, label, display string, length int) (*m2LabelProbe, bool) {
 	return p.create(t, []string{label}, display, length, &p.results)
 }
 
-// create makes one VM with the base labels and extra, and records its
-// outcome in into. A synchronous 4xx is a refusal, which creates nothing;
-// a 429 is neither a refusal nor an acceptance. An accepted VM is read once
-// running, or after m2T04bRunningFor, then deleted and waited for until
-// 404. It returns false when probing must stop.
 func (p *m2T04b) create(t *testing.T, extra []string, display string, length int, into *[]*m2LabelProbe) (*m2LabelProbe, bool) {
 	env := p.env
 	r := &m2LabelProbe{Display: display, Length: length}
@@ -302,22 +231,18 @@ func (p *m2T04b) create(t *testing.T, extra []string, display string, length int
 			r.Verdict = "refused"
 			return r, true
 		}
-		// No answer, or a 5xx: a VM may exist without an ID. The session
-		// cleanup finds it by its group label; no other probe may start.
+
 		r.Verdict = "inconclusive: no usable answer"
 		m2Errorf(t, "probe %s: %v; stopping the probes", display, err)
 		return r, false
 	}
 	if err != nil {
-		// Its ledger line could not be written: it is still deleted below.
 		m2Errorf(t, "probe %s: %v", display, err)
 	}
 	r.Verdict = "accepted"
 	return r, p.inspectAndDelete(t, r, id, name, sent)
 }
 
-// inspectAndDelete reads the labels of an accepted probe VM, deletes it and
-// waits for its 404. It returns false when the VM is not confirmed gone.
 func (p *m2T04b) inspectAndDelete(t *testing.T, r *m2LabelProbe, id, name string, sent []string) bool {
 	env := p.env
 	var got []string
@@ -359,7 +284,6 @@ func (p *m2T04b) inspectAndDelete(t *testing.T, r *m2LabelProbe, id, name string
 	return true
 }
 
-// outcome renders a create's outcome for the summary.
 func (r *m2LabelProbe) outcome() string {
 	switch {
 	case r.Verdict == "accepted":
@@ -370,7 +294,6 @@ func (r *m2LabelProbe) outcome() string {
 	return r.Verdict
 }
 
-// report adds the controls, the table and the findings to the summary.
 func (p *m2T04b) report() {
 	sum := p.env.sum
 	for _, c := range p.controls {
@@ -420,7 +343,6 @@ func (p *m2T04b) report() {
 	sum.Addf("T04b fleeting-group- plus a 48-character group name (%d characters) fits: %s", m2GroupLabelMax, fits)
 }
 
-// reportUsage adds the VM time and cost from the ledger.
 func (p *m2T04b) reportUsage() {
 	idx, err := m2SessionLedger(p.env)
 	if err != nil {
@@ -430,17 +352,12 @@ func (p *m2T04b) reportUsage() {
 	m2SummarizeUsage(p.env, idx, time.Now())
 }
 
-// m2FakeLabelRule refuses, like the API might, a label set with a label
-// that has ':' or '/', is not ASCII, or is longer than 60 bytes.
 func m2FakeLabelRule(labels []string) bool {
 	return slices.ContainsFunc(labels, func(l string) bool {
 		return strings.ContainsAny(l, ":/") || len(l) > 60 || strings.ContainsFunc(l, func(r rune) bool { return r > 127 })
 	})
 }
 
-// T04b against a tenant that refuses some formats and lengths over 60, and
-// lowercases labels: each format is told apart, the maximum length is found
-// by search, and no two probe VMs are ever alive together.
 func TestM2_FakeT04bLabelFormats(t *testing.T) {
 	tenant := m2FakeTenant()
 	tenant.labelRule, tenant.foldLabels = m2FakeLabelRule, true
@@ -479,8 +396,6 @@ func TestM2_FakeT04bLabelFormats(t *testing.T) {
 	m2FakeAudit(t, f, env)
 }
 
-// A 429 on a probe is not a verdict on its label: the probe is reported
-// inconclusive, not refused, and the probes go on.
 func TestM2_FakeT04bRateLimited(t *testing.T) {
 	tenant := m2FakeTenant()
 	tenant.labelRule, tenant.foldLabels, tenant.rateLimitLabel = m2FakeLabelRule, true, "a.b"
@@ -499,8 +414,6 @@ func TestM2_FakeT04bRateLimited(t *testing.T) {
 	m2FakeAudit(t, f, env)
 }
 
-// m2ChildT04bStuck runs T04b on a tenant that refuses the first delete of a
-// probe VM.
 func m2ChildT04bStuck(t *testing.T) m2ChildReport {
 	tenant := m2FakeTenant()
 	tenant.stuckProbeDeletes = 1
@@ -509,9 +422,6 @@ func m2ChildT04bStuck(t *testing.T) m2ChildReport {
 	return m2ChildReport{Runs: []m2ChildRun{m2ChildSession(t, f, env, "T04b", m2RunT04b)}}
 }
 
-// A probe VM that is not confirmed gone, here the first control's, stops
-// the probes, so that two are never alive together, and fails T04b; the
-// session cleanup deletes it.
 func TestM2_FakeT04bStopsOnAProbeLeft(t *testing.T) {
 	run := m2RunChild(t, "t04b-stuck", 5*time.Minute).Run(t, "T04b")
 	if run.Passed {
@@ -528,8 +438,6 @@ func TestM2_FakeT04bStopsOnAProbeLeft(t *testing.T) {
 	}
 }
 
-// m2ChildT04bRule runs T04b on a tenant that refuses every create whose
-// labels rule matches.
 func m2ChildT04bRule(rule func([]string) bool) func(*testing.T) m2ChildReport {
 	return func(t *testing.T) m2ChildReport {
 		tenant := m2FakeTenant()
@@ -540,11 +448,6 @@ func m2ChildT04bRule(rule func([]string) bool) func(*testing.T) m2ChildReport {
 	}
 }
 
-// The tenant refuses the base labels themselves (any label over 30
-// characters, and the group label has 38), or any third label. Either way
-// every probe would look refused: T04b stops at the control that fails,
-// names it, and fails inconclusive; the first control's VM, when accepted,
-// is deleted.
 func TestM2_FakeT04bControlsRefused(t *testing.T) {
 	for _, tc := range []struct {
 		scenario, control string
@@ -580,8 +483,6 @@ func TestM2_FakeT04bControlsRefused(t *testing.T) {
 }
 
 func TestM2_T04bHelpers(t *testing.T) {
-	// Every length the probes or the search can ask for: 1 up to the
-	// longest probe length.
 	for n := 1; n <= slices.Max(m2T04bLengths[:]); n++ {
 		l := m2LengthLabel(n)
 		if len(l) != n || strings.Trim(l, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" ||

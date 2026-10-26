@@ -27,10 +27,6 @@ import (
 	"gitlab.com/codeinloop/fleeting-plugin-magalucloud/internal/mgcclient"
 )
 
-// The tests of this file check the harness itself. They need neither the
-// API key nor M2_CONFIRM and never touch ~/.m2t or the network.
-// Fixtures: example UUIDs, RFC 5737 and RFC 3849 addresses only.
-
 const (
 	m2FixtureVMID    = "00000000-0000-4000-8000-000000000001"
 	m2FixtureIPID    = "00000000-0000-4000-8000-000000000002"
@@ -56,8 +52,6 @@ func TestM2_Guards(t *testing.T) {
 		return got
 	}
 
-	// A key alone must not be enough. m2Require makes no API call, so a fake
-	// key is harmless here.
 	t.Setenv(APIKeyEnv, m2FixtureKey)
 	t.Setenv("M2_CONFIRM", "")
 	if !skipped("no confirmation") {
@@ -80,7 +74,7 @@ func TestM2_LoadConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("m2LoadConfig() = %v", err)
 	}
-	// The default session is the time to the second and a random suffix.
+
 	if !regexp.MustCompile(`^20261025123000-[0-9a-f]{4}$`).MatchString(cfg.Session) {
 		t.Errorf("default session = %q, want 20261025123000-<4 hex>", cfg.Session)
 	}
@@ -153,8 +147,6 @@ func TestM2_PluginConfigOmitsAPIKey(t *testing.T) {
 		t.Errorf("plugin config JSON has the redaction marker: %s", data)
 	}
 
-	// What the plugin does with it: fleeting decodes it into the group, and
-	// Resolve falls back to MGC_API_KEY.
 	g := &InstanceGroup{}
 	if err := json.Unmarshal(data, g); err != nil {
 		t.Fatal(err)
@@ -179,8 +171,6 @@ func TestM2_PluginConfigOmitsAPIKey(t *testing.T) {
 		t.Errorf("Labels() = %q, want %q", got, want)
 	}
 
-	// The trap the map avoids: through the struct the plugin would get the
-	// marker as its key.
 	data, err = json.Marshal(PluginConfig{Name: "m2t-x", APIKey: NewSecret(m2FixtureKey)})
 	if err != nil {
 		t.Fatal(err)
@@ -206,7 +196,7 @@ func TestM2_Sanitize(t *testing.T) {
 		{"token AbCdEf0123456789AbCdEf0123456789xyz!", "token <token>!"},
 		{"pub ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOb3Vx2hZf9VbW5TqQ4c m2t", "pub ssh-ed25519 <token> m2t"},
 		{"the key is " + m2FixtureKey, "the key is <redacted>"},
-		// Literals survive.
+
 		{
 			"type BV1-1-10, image cloud-ubuntu-24.04 LTS, region br-se1, go1.26.0, status 404, " +
 				"slug creating_error_quota_floating_ip, header X-Request-Id, took 1m30.5s, " +
@@ -277,8 +267,6 @@ func TestM2_ErrorsCarryNoBody(t *testing.T) {
 		t.Error("m2Wrap(nil) is not nil")
 	}
 
-	// The plugin's own API errors keep a body excerpt; the test output drops
-	// it and keeps the context, the status and the slug.
 	pluginErr := fmt.Errorf("validating api_key: %w",
 		&mgcclient.APIError{StatusCode: http.StatusForbidden, Slug: "forbidden", Message: "tenant acme-corp has no access"})
 	if got, want := m2PluginError(pluginErr), `validating api_key: magalu api: status 403, slug "forbidden"`; got != want {
@@ -336,7 +324,6 @@ func TestM2_Ledger(t *testing.T) {
 		t.Error("Created() accepted an empty ID")
 	}
 
-	// An earlier session, whose last line was torn by a crash.
 	old := `{"event":"created","type":"vm","name":"m2t-old-0123abcd","id":"` + m2FixtureVMID + `","session":"s0"}` + "\n" + `{"event":"crea`
 	if err := os.WriteFile(filepath.Join(dir, "ledger-s0.jsonl"), []byte(old), 0o600); err != nil {
 		t.Fatal(err)
@@ -398,7 +385,6 @@ func TestM2_Ledger(t *testing.T) {
 		t.Errorf("m2ReadLedgers(missing) = %+v, %v", empty, err)
 	}
 
-	// A session-scoped read sees its own ledger only.
 	own, err := m2ReadLedgerFiles(path)
 	if err != nil || own.Files != 1 {
 		t.Fatalf("m2ReadLedgerFiles(s1) = %+v, %v", own, err)
@@ -412,7 +398,6 @@ func TestM2_Ledger(t *testing.T) {
 	}
 }
 
-// m2SelectionIndex is a ledger with one resource of each type.
 func m2SelectionIndex(t *testing.T) *m2LedgerIndex {
 	t.Helper()
 	dir := t.TempDir()
@@ -465,7 +450,6 @@ func TestM2_CleanupSelection(t *testing.T) {
 		}
 	}
 
-	// Scoped to session s1: only its exact group label, or its ledger.
 	session := m2SessionGroupLabel("s1")
 	for _, tc := range []struct {
 		desc   string
@@ -572,9 +556,6 @@ func TestM2_WatchdogDelay(t *testing.T) {
 	}
 }
 
-// m2RecordingTB stands in for the testing.TB of a test whose failure is the
-// expected outcome: it records errors and cleanups instead of acting on
-// them.
 type m2RecordingTB struct {
 	testing.TB
 	mu       sync.Mutex
@@ -596,7 +577,6 @@ func (r *m2RecordingTB) Error(args ...any) {
 	r.errs = append(r.errs, fmt.Sprint(args...))
 }
 
-// finish runs the recorded cleanups, last first, and returns the errors.
 func (r *m2RecordingTB) finish() []string {
 	r.mu.Lock()
 	fs := slices.Clone(r.cleanups)
@@ -623,8 +603,6 @@ func TestM2_ArmCleanup(t *testing.T) {
 	}
 	halt := func() { halts.Add(1) }
 
-	// The watchdog fires: it raises the halt before cleaning, and the test
-	// then fails, since it ran out of time.
 	tb := &m2RecordingTB{TB: t}
 	sum := &m2Summary{}
 	m2ArmCleanupWith(tb, sum, time.Now().Add(2*time.Second), true, halt, run)
@@ -647,7 +625,6 @@ func TestM2_ArmCleanup(t *testing.T) {
 		t.Errorf("summary = %q", lines)
 	}
 
-	// No deadline: no watchdog, no halt, one run, no failure.
 	calls.Store(0)
 	tb = &m2RecordingTB{TB: t}
 	m2ArmCleanupWith(tb, &m2Summary{}, time.Time{}, false, halt, run)
@@ -655,7 +632,6 @@ func TestM2_ArmCleanup(t *testing.T) {
 		t.Errorf("without a deadline: %d runs, %d halts, errors %q; want 1 run and no new halt or error", calls.Load(), halts.Load(), errs)
 	}
 
-	// Something left: the test fails.
 	left = 2
 	tb = &m2RecordingTB{TB: t}
 	m2ArmCleanupWith(tb, &m2Summary{}, time.Time{}, false, halt, run)
@@ -683,9 +659,7 @@ func TestM2_SecurityGroupSource(t *testing.T) {
 	if _, err := m2SSHSource(""); err == nil {
 		t.Error(`m2SSHSource("") accepted it`)
 	}
-	// The checks come before any API call or ledger line: the nil client,
-	// ledger and env would panic otherwise. An empty source is valid for
-	// the security group: it means no ingress rule.
+
 	ctx := context.Background()
 	for _, bad := range []string{"203.0.113.0/24", "0.0.0.0/0", "2001:db8::1", "2001:db8::1/128", "not-an-ip"} {
 		if _, err := m2SSHSource(bad); err == nil {
@@ -794,7 +768,6 @@ func TestM2_Session1Helpers(t *testing.T) {
 		}
 	}
 
-	// Real hclog output, with the implied args the plugin's Init adds.
 	var buf bytes.Buffer
 	lg := hclog.New(&hclog.LoggerOptions{Name: "plugin", Output: &buf, Level: hclog.Trace}).
 		With("group", "m2t-s", "region", "br-se1")
@@ -905,7 +878,6 @@ func TestM2_Usage(t *testing.T) {
 }
 
 func TestM2_SafetyHelpers(t *testing.T) {
-	// Increase joins one error per failed create: every API message goes.
 	apiErr := func(name string) error {
 		return fmt.Errorf("creating instance %s: %w", name, &mgcclient.APIError{
 			StatusCode: http.StatusBadRequest, Slug: "bad_request", Message: "tenant acme-corp: invalid image"})
@@ -916,7 +888,6 @@ func TestM2_SafetyHelpers(t *testing.T) {
 		t.Errorf("m2ErrString(joined) = %q, want both errors reduced to status and slug", out)
 	}
 
-	// The home directory names the user.
 	home := filepath.Join(t.TempDir(), "someuser")
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -957,7 +928,6 @@ func TestM2_SafetyHelpers(t *testing.T) {
 		t.Errorf("m2CheckDeadline(no deadline) = %v", err)
 	}
 
-	// The halt: raised before Bind cancels at once; Raised on nil is false.
 	h := newM2Halt()
 	h.Raise()
 	ctx, cancel := h.Bind(context.Background())

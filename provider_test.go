@@ -20,9 +20,8 @@ import (
 	"gitlab.com/codeinloop/fleeting-plugin-magalucloud/internal/mgcclient/fake"
 )
 
-// Fixtures: example values only (SEC-007).
 const (
-	providerAPIKey     = "test-api-key-AC008-marker-0000" //nolint:gosec // G101 false positive: fake fixture.
+	providerAPIKey     = "test-api-key-AC008-marker-0000" //nolint:gosec
 	testMachineType    = "BV1-1-10"
 	testImage          = "cloud-ubuntu-24.04 LTS"
 	testSSHKey         = "runner-key"
@@ -30,12 +29,11 @@ const (
 	providerUserDataFn = "/etc/runner/user-data.yaml"
 	testPrivateKey     = "-----BEGIN OPENSSH PRIVATE KEY-----\nPRIVKEY-AC008-marker\n-----END OPENSSH PRIVATE KEY-----\n"
 	privateKeyMarker   = "PRIVKEY-AC008-marker"
-	testPassword       = "PASSWORD-AC008-marker" //nolint:gosec // G101 false positive: fake fixture.
+	testPassword       = "PASSWORD-AC008-marker" //nolint:gosec
 	memberName         = "ci-0123abcd"
 	groupLabel         = "fleeting-group-ci"
 )
 
-// syncBuffer is a goroutine-safe log sink.
 type syncBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
@@ -73,7 +71,6 @@ func validSettings() provider.Settings {
 	}}
 }
 
-// hermeticDeps keeps Resolve away from the real environment and filesystem.
 func hermeticDeps() ResolveDeps {
 	return ResolveDeps{
 		LookupEnv: func(string) (string, bool) { return "", false },
@@ -94,14 +91,12 @@ func newLogger(buf *syncBuffer) hclog.Logger {
 	return hclog.New(&hclog.LoggerOptions{Output: buf, Level: hclog.Trace})
 }
 
-// initGroup returns an initialized group backed by f.
 func initGroup(t *testing.T, f *fake.API) *InstanceGroup {
 	t.Helper()
 	g, _ := initGroupLogged(t, f)
 	return g
 }
 
-// initGroupLogged returns an initialized group backed by f and its log sink.
 func initGroupLogged(t *testing.T, f *fake.API) (*InstanceGroup, *syncBuffer) {
 	t.Helper()
 	buf := &syncBuffer{}
@@ -112,9 +107,6 @@ func initGroupLogged(t *testing.T, f *fake.API) (*InstanceGroup, *syncBuffer) {
 	return g, buf
 }
 
-// secretForms returns the renderings of a secret that fmt and hclog can
-// produce: the raw string, its bytes as a decimal list (%v, %d), as Go hex
-// literals (%#v), as plain hex (%x, %X, % x) and as base64 (JSON []byte).
 func secretForms(secret string) []string {
 	b := []byte(secret)
 	return []string{
@@ -128,7 +120,6 @@ func secretForms(secret string) []string {
 	}
 }
 
-// leakedSecret returns the first secret form found in text, or "".
 func leakedSecret(text string, secrets ...string) string {
 	for _, sec := range secrets {
 		for _, form := range secretForms(sec) {
@@ -142,19 +133,18 @@ func leakedSecret(text string, secrets ...string) string {
 
 func TestInitSuccess(t *testing.T) {
 	f := &fake.API{}
-	// Members (REQ-003, D-027): exact name and group label.
+
 	f.AddInstanceIn(memberName, fake.StateRunning, fake.StatusCompleted, groupLabel)
 	f.AddInstanceIn("ci-89abcdef", fake.StateNew, fake.StatusProvisioning, "team-x", groupLabel)
-	// Non-members (SEC-003, AC-004).
-	f.AddInstanceIn("ci-11111111", fake.StateRunning, fake.StatusCompleted)                     // same prefix, no label
-	f.AddInstanceIn("ci-22222222", fake.StateRunning, fake.StatusCompleted, "fleeting-group-c") // other label
-	f.AddInstanceIn("web-33333333", fake.StateRunning, fake.StatusCompleted, groupLabel)        // label, wrong name
+
+	f.AddInstanceIn("ci-11111111", fake.StateRunning, fake.StatusCompleted)
+	f.AddInstanceIn("ci-22222222", fake.StateRunning, fake.StatusCompleted, "fleeting-group-c")
+	f.AddInstanceIn("web-33333333", fake.StateRunning, fake.StatusCompleted, groupLabel)
 	f.AddInstanceIn("ci-arm-44444444", fake.StateRunning, fake.StatusCompleted, "fleeting-group-ci-arm")
-	f.AddInstanceIn("ci-arm-55555555", fake.StateRunning, fake.StatusCompleted, groupLabel) // group ci-arm name
-	f.AddInstanceIn("ci-0123ABCD", fake.StateRunning, fake.StatusCompleted, groupLabel)     // uppercase hex
-	f.AddInstanceIn("ci-0123abcd0", fake.StateRunning, fake.StatusCompleted, groupLabel)    // too long
-	// Valid name, label close to but not equal to the group label: exact
-	// equality, no prefix, case or whitespace leniency (REQ-003, SEC-003).
+	f.AddInstanceIn("ci-arm-55555555", fake.StateRunning, fake.StatusCompleted, groupLabel)
+	f.AddInstanceIn("ci-0123ABCD", fake.StateRunning, fake.StatusCompleted, groupLabel)
+	f.AddInstanceIn("ci-0123abcd0", fake.StateRunning, fake.StatusCompleted, groupLabel)
+
 	f.AddInstanceIn("ci-a0000001", fake.StateRunning, fake.StatusCompleted, "fleeting-group-ci-arm")
 	f.AddInstanceIn("ci-a0000002", fake.StateRunning, fake.StatusCompleted, "Fleeting-Group-ci")
 	f.AddInstanceIn("ci-a0000003", fake.StateRunning, fake.StatusCompleted, "fleeting-group-ci ")
@@ -356,7 +346,7 @@ func TestInitFailures(t *testing.T) {
 			if tt.noCalls && len(f.Calls()) != 0 {
 				t.Errorf("API called before local validation passed: %+v", f.Calls())
 			}
-			// A failed Init leaves the group unusable rather than half set up.
+
 			if hbErr := g.Heartbeat(context.Background(), fake.ExampleID(1)); !errors.Is(hbErr, errNotInitialized) {
 				t.Errorf("Heartbeat after failed Init = %v, want errNotInitialized", hbErr)
 			}
@@ -364,7 +354,6 @@ func TestInitFailures(t *testing.T) {
 	}
 }
 
-// D-043: a 401 or 403 from the SSH key API only warns.
 func TestInitSSHKeyAuthErrorWarns(t *testing.T) {
 	for _, status := range []int{401, 403} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
@@ -385,8 +374,6 @@ func TestInitSSHKeyAuthErrorWarns(t *testing.T) {
 	}
 }
 
-// With no injected client, Init builds the real one. A cancelled context
-// keeps the credentials check from reaching the network.
 func TestInitBuildsRealClient(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -442,8 +429,6 @@ func TestConnectInfo(t *testing.T) {
 		}
 	})
 
-	// D-050: empty protocol means ssh, explicit ssh is kept, the port
-	// defaults to 22 only when unset.
 	for _, tc := range []struct {
 		name     string
 		protocol provider.Protocol
@@ -525,8 +510,7 @@ func TestHeartbeat(t *testing.T) {
 	healthy := []struct{ state, status string }{
 		{"running", "completed"},
 	}
-	// Every unhealthy class: D-024 rule 7, plus creating (rule 5), deleting
-	// (rule 4) and deleted (rule 1) literals of an existing VM.
+
 	unhealthy := []struct{ state, status string }{
 		{"error", "completed"},
 		{"stopped", "completed"},
@@ -605,8 +589,6 @@ func TestHeartbeatMissingAndForeign(t *testing.T) {
 	}
 }
 
-// D-052: a transient API or transport error is no evidence of a bad VM, so
-// Heartbeat returns nil and warns.
 func TestHeartbeatTransientErrorIsHealthy(t *testing.T) {
 	f := &fake.API{}
 	id := f.AddInstanceIn(memberName, fake.StateRunning, fake.StatusCompleted, groupLabel)
@@ -633,16 +615,12 @@ func TestHeartbeatTransientErrorIsHealthy(t *testing.T) {
 		}
 	}
 
-	// Positive evidence still fails while transient errors are ignored.
 	f.SetStatus(id, "stopped", fake.StatusCompleted)
 	if err := g.Heartbeat(context.Background(), id); !errors.Is(err, provider.ErrInstanceUnhealthy) {
 		t.Errorf("Heartbeat(stopped) = %v, want ErrInstanceUnhealthy", err)
 	}
 }
 
-// D-052: Heartbeat bounds itself; its own timeout is transient. The fake
-// gives up on its own after 2s, so a regression of the own timeout fails the
-// test instead of hanging it.
 func TestHeartbeatOwnTimeout(t *testing.T) {
 	f := &fake.API{}
 	id := f.AddInstanceIn(memberName, fake.StateRunning, fake.StatusCompleted, groupLabel)
@@ -696,8 +674,6 @@ func TestHeartbeatDefaultTimeout(t *testing.T) {
 	}
 }
 
-// A cancellation by the caller is returned as the bare context.Canceled,
-// never turned into nil: it is no evidence of a healthy VM.
 func TestHeartbeatCallerCanceled(t *testing.T) {
 	f := &fake.API{}
 	id := f.AddInstanceIn(memberName, fake.StateRunning, fake.StatusCompleted, groupLabel)
@@ -708,19 +684,16 @@ func TestHeartbeatCallerCanceled(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := g.Heartbeat(ctx, id); err != context.Canceled { //nolint:errorlint // asserts the bare sentinel, not a wrapped one.
+	if err := g.Heartbeat(ctx, id); err != context.Canceled { //nolint:errorlint
 		t.Fatalf("Heartbeat() = %v, want bare context.Canceled", err)
 	}
 
-	// Positive evidence wins over a cancellation that arrived too late.
 	f.GetInstanceFunc = nil
 	if err := g.Heartbeat(ctx, fake.ExampleID(404)); !errors.Is(err, provider.ErrInstanceUnhealthy) {
 		t.Fatalf("Heartbeat(missing) = %v, want ErrInstanceUnhealthy", err)
 	}
 }
 
-// AC-008, SEC-001, SEC-002: neither the API key, the user_data nor the
-// connector private key reaches the logs or the errors, even at trace level.
 func TestNoSecretsInLogs(t *testing.T) {
 	f := &fake.API{}
 	member := f.AddInstanceIn(memberName, fake.StateRunning, fake.StatusCompleted, groupLabel)
@@ -744,7 +717,6 @@ func TestNoSecretsInLogs(t *testing.T) {
 		errs = append(errs, err, g.Heartbeat(ctx, id))
 	}
 
-	// Failing Inits, each with the secrets configured.
 	for _, fail := range []func(*fake.API){
 		func(f *fake.API) { f.FailNext(fake.MethodCheckCredentials, fake.APIError(401, "unauthorized")) },
 		func(f *fake.API) { f.Images = []string{"other"} },
@@ -760,7 +732,6 @@ func TestNoSecretsInLogs(t *testing.T) {
 	_, err := newTestGroup(f, bad).Init(ctx, logger, validSettings())
 	errs = append(errs, err)
 
-	// Any rendering of the group itself, through fmt and hclog.
 	for _, verb := range groupVerbs {
 		logger.Info("group", "rendered", fmt.Sprintf(verb, g), "rendered_value", fmt.Sprintf(verb, *g))
 	}
@@ -814,7 +785,6 @@ func TestSuspendResumeNotSupported(t *testing.T) {
 	}
 }
 
-// REQ-011, D-017: Shutdown deletes nothing.
 func TestShutdownDeletesNothing(t *testing.T) {
 	f := &fake.API{}
 	f.AddInstanceIn(memberName, fake.StateRunning, fake.StatusCompleted, groupLabel)
@@ -831,7 +801,6 @@ func TestShutdownDeletesNothing(t *testing.T) {
 	}
 }
 
-// Update, Increase and Decrease refuse to run before a successful Init.
 func TestLifecycleBeforeInit(t *testing.T) {
 	g := &InstanceGroup{}
 	ctx := context.Background()
@@ -855,11 +824,8 @@ func TestLifecycleBeforeInit(t *testing.T) {
 	}
 }
 
-// groupVerbs are the fmt verbs a log statement could apply to the group.
 var groupVerbs = []string{"%s", "%q", "%v", "%+v", "%d", "%#v", "%x", "%X"}
 
-// AC-008, SEC-001, D-037: no fmt verb and no hclog format renders the
-// connector private key or password held by the group.
 func TestGroupRenderingRedacted(t *testing.T) {
 	g, _ := initGroupLogged(t, &fake.API{})
 
@@ -888,8 +854,6 @@ func TestGroupRenderingRedacted(t *testing.T) {
 	}
 }
 
-// REQ-002: a failing Init after a successful one leaves the group
-// uninitialized instead of mixing old and new state.
 func TestReinitFailureResets(t *testing.T) {
 	f := &fake.API{}
 	id := f.AddInstanceIn(memberName, fake.StateRunning, fake.StatusCompleted, groupLabel)
@@ -912,7 +876,6 @@ func TestReinitFailureResets(t *testing.T) {
 		t.Errorf("groupInstances after failed re-Init = %v, want errNotInitialized", err)
 	}
 
-	// A later good Init works again.
 	if _, err := g.Init(context.Background(), hclog.NewNullLogger(), validSettings()); err != nil {
 		t.Fatalf("third Init = %v", err)
 	}

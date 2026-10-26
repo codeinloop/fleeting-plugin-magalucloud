@@ -15,7 +15,6 @@ import (
 	"time"
 )
 
-// Fake values only (SEC-007).
 const (
 	testAPIKey    = "fake-key-0123456789abcdef"
 	testEnvAPIKey = "fake-env-key-fedcba9876543210"
@@ -116,7 +115,7 @@ func TestSecretUnmarshalJSON(t *testing.T) {
 		name     string
 		raw      string
 		want     string
-		wantKind string // non-empty means a type error with this JSON kind
+		wantKind string
 	}{
 		{"string", `{"api_key":"abc"}`, "abc", ""},
 		{"null", `{"api_key":null}`, "", ""},
@@ -241,7 +240,6 @@ func TestResolvedIdentityIsImmutable(t *testing.T) {
 		t.Fatalf("Resolve: %v", err)
 	}
 
-	// Mutate everything the caller can reach.
 	c.Name = "other"
 	c.Labels[0] = "mutated"
 	labels := r.Labels()
@@ -340,24 +338,22 @@ func TestResolveCopiesOptionalFields(t *testing.T) {
 	if r.SecurityGroupIDs[0] != "sg-a" {
 		t.Errorf("SecurityGroupIDs aliases the input slice")
 	}
-	// D-037: group label first, then extras in order.
+
 	if want := []string{"fleeting-group-ci", "team-ci", "env-test"}; !reflect.DeepEqual(r.Labels(), want) {
 		t.Errorf("Labels = %v, want %v", r.Labels(), want)
 	}
 }
 
-// labelFormMsg ends the error of a label in a form the Magalu API refuses.
 const labelFormMsg = "must have only lowercase letters, digits and hyphens, and start and end with a letter or digit"
 
 func TestResolveValidation(t *testing.T) {
 	tests := []struct {
 		name    string
 		mutate  func(*PluginConfig)
-		wantErr string // empty means success
+		wantErr string
 	}{
 		{"valid", func(*PluginConfig) {}, ""},
 
-		// name (D-027)
 		{"name single char", func(c *PluginConfig) { c.Name = "a" }, ""},
 		{"name two chars", func(c *PluginConfig) { c.Name = "a1" }, ""},
 		{"name with hyphen", func(c *PluginConfig) { c.Name = "ci-arm" }, ""},
@@ -370,37 +366,32 @@ func TestResolveValidation(t *testing.T) {
 		{"name underscore", func(c *PluginConfig) { c.Name = "ci_arm" }, "name"},
 		{"name dot", func(c *PluginConfig) { c.Name = "ci.arm" }, "name"},
 
-		// required fields
 		{"machine_type missing", func(c *PluginConfig) { c.MachineType = "" }, "machine_type is required"},
 		{"image missing", func(c *PluginConfig) { c.Image = "" }, "image is required"},
 		{"ssh_key_name missing", func(c *PluginConfig) { c.SSHKeyName = "" }, "ssh_key_name is required"},
 
-		// max_size (VER-C2: uint32 on the wire)
 		{"max_size missing", func(c *PluginConfig) { c.MaxSize = 0 }, "max_size is required"},
 		{"max_size negative", func(c *PluginConfig) { c.MaxSize = -1 }, "max_size -1 must be between 1 and 4294967295"},
 		{"max_size one", func(c *PluginConfig) { c.MaxSize = 1 }, ""},
 		{"max_size uint32 max", func(c *PluginConfig) { c.MaxSize = math.MaxUint32 }, ""},
 		{"max_size over uint32", func(c *PluginConfig) { c.MaxSize = math.MaxUint32 + 1 }, "max_size 4294967296 must be between"},
 
-		// region (REQ-012)
 		{"region br-se1", func(c *PluginConfig) { c.Region = "br-se1" }, ""},
 		{"region br-ne1", func(c *PluginConfig) { c.Region = "br-ne1" }, ""},
 		{"region unknown", func(c *PluginConfig) { c.Region = "us-east-1" }, `region "us-east-1"`},
 
-		// creation_timeout (REQ-009)
 		{"creation_timeout valid", func(c *PluginConfig) { c.CreationTimeout = "1m30s" }, ""},
 		{"creation_timeout invalid", func(c *PluginConfig) { c.CreationTimeout = "five" }, "not a valid duration"},
 		{"creation_timeout zero", func(c *PluginConfig) { c.CreationTimeout = "0s" }, "greater than zero"},
 		{"creation_timeout negative", func(c *PluginConfig) { c.CreationTimeout = "-1m" }, "greater than zero"},
 
-		// labels (D-036)
 		{"label valid", func(c *PluginConfig) { c.Labels = []string{"team-ci"} }, ""},
 		{"label 63 chars", func(c *PluginConfig) { c.Labels = []string{strings.Repeat("x", 63)} }, ""},
 		{"label 63 chars, all forms", func(c *PluginConfig) { c.Labels = []string{"a0-" + strings.Repeat("x", 59) + "9"} }, ""},
 		{"label 1 char", func(c *PluginConfig) { c.Labels = []string{"7"} }, ""},
 		{"label 63 multibyte chars", func(c *PluginConfig) { c.Labels = []string{strings.Repeat("é", 63)} }, labelFormMsg},
 		{"label 64 chars", func(c *PluginConfig) { c.Labels = []string{strings.Repeat("x", 64)} }, "at most 63 characters"},
-		// Formats the Magalu API refuses with a 422.
+
 		{"label key=value", func(c *PluginConfig) { c.Labels = []string{"k=v"} }, `labels[0] "k=v" ` + labelFormMsg},
 		{"label env=prod", func(c *PluginConfig) { c.Labels = []string{"env=prod"} }, labelFormMsg},
 		{"label colon", func(c *PluginConfig) { c.Labels = []string{"a:b"} }, labelFormMsg},
@@ -429,7 +420,6 @@ func TestResolveValidation(t *testing.T) {
 		{"label prefix without hyphen ok", func(c *PluginConfig) { c.Labels = []string{"fleeting-groupie"} }, ""},
 		{"label duplicate", func(c *PluginConfig) { c.Labels = []string{"a", "b", "a"} }, `labels[2] "a" is a duplicate`},
 
-		// user_data_file (D-030)
 		{"user_data_file missing file", func(c *PluginConfig) { c.UserDataFile = "/nonexistent/fake" }, "reading user_data_file"},
 		{"user_data_file present", func(c *PluginConfig) { c.UserDataFile = "/etc/fake/ud" }, ""},
 	}
@@ -509,9 +499,6 @@ func TestResolveAPIKey(t *testing.T) {
 }
 
 func TestResolveUserData(t *testing.T) {
-	// base64 (StdEncoding, padded) turns 3n bytes into 4n characters, so
-	// 48750 bytes encode to exactly 65000 characters and 48751 bytes to
-	// 65004, the smallest encoded length above the limit.
 	tests := []struct {
 		name       string
 		size       int
@@ -694,14 +681,14 @@ func TestInstanceNames(t *testing.T) {
 		{"ci-012abcff", true},
 		{"ci-00000000", true},
 		{"ci-1a2b3c4d", true},
-		{"ci-arm-1a2b3c4d", false}, // another group (D-027)
-		{"ci-1A2B3C4D", false},     // uppercase hex
-		{"ci-1a2b3c4", false},      // 7 hex
-		{"ci-1a2b3c4d5", false},    // 9 hex
-		{"ci-1a2b3c4g", false},     // not hex
-		{"xci-1a2b3c4d", false},    // prefix
-		{"ci-1a2b3c4d\n", false},   // trailing newline
-		{"ci1a2b3c4d", false},      // no separator
+		{"ci-arm-1a2b3c4d", false},
+		{"ci-1A2B3C4D", false},
+		{"ci-1a2b3c4", false},
+		{"ci-1a2b3c4d5", false},
+		{"ci-1a2b3c4g", false},
+		{"xci-1a2b3c4d", false},
+		{"ci-1a2b3c4d\n", false},
+		{"ci1a2b3c4d", false},
 		{"", false},
 	}
 	for _, tt := range tests {
@@ -828,8 +815,6 @@ func TestSecretRedaction(t *testing.T) {
 	})
 
 	t.Run("unexported holder", func(t *testing.T) {
-		// Reflection through an unexported field bypasses Format; the
-		// pointer representation still hides the content.
 		type holder struct{ cfg PluginConfig }
 		h := holder{cfg: validConfig()}
 		for _, verb := range []string{"%v", "%+v", "%#v"} {

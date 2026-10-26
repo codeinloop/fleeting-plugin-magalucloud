@@ -22,11 +22,8 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// testAPIKey is a made-up value used to check that the key never leaks
-// (SEC-001, AC-008). It is not a real credential.
 const testAPIKey = "test-api-key-not-real-7f3a9c"
 
-// countingLimiter records how often a read waited on the limiter.
 type countingLimiter struct{ n atomic.Int64 }
 
 func (l *countingLimiter) Wait(ctx context.Context) error {
@@ -34,7 +31,6 @@ func (l *countingLimiter) Wait(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// recorder keeps what a test server received.
 type recorder struct {
 	mu       sync.Mutex
 	requests []*http.Request
@@ -76,7 +72,7 @@ func (r *recorder) lastBody() []byte {
 
 type testEnv struct {
 	client *Client
-	// rec records the regional endpoint, globalRec the global one (SSH keys).
+
 	rec       *recorder
 	globalRec *recorder
 	logs      *bytes.Buffer
@@ -94,9 +90,6 @@ func recordingServer(t *testing.T, rec *recorder, mux http.Handler) *httptest.Se
 	return srv
 }
 
-// newTestEnv starts two recording httptest servers sharing mux, one as the
-// regional base URL and one as the global URL, and a client pointed at them.
-// The logger captures everything down to trace level.
 func newTestEnv(t *testing.T, mux http.Handler, tweak ...func(*options)) *testEnv {
 	t.Helper()
 
@@ -127,7 +120,6 @@ func newTestEnv(t *testing.T, mux http.Handler, tweak ...func(*options)) *testEn
 	return &testEnv{client: c, rec: rec, globalRec: globalRec, logs: logs, limiter: limiter}
 }
 
-// assertNoSecret fails if the API key appears in the logs or in errs.
 func (e *testEnv) assertNoSecret(t *testing.T, errs ...error) {
 	t.Helper()
 	if strings.Contains(e.logs.String(), testAPIKey) {
@@ -140,8 +132,6 @@ func (e *testEnv) assertNoSecret(t *testing.T, errs ...error) {
 	}
 }
 
-// assertNoSDKError fails if an SDK error type is reachable in the chain: the
-// SDK HTTPError holds the request headers, X-API-Key included (M09).
 func assertNoSDKError(t *testing.T, err error) {
 	t.Helper()
 	var httpErr *sdkclient.HTTPError
@@ -187,9 +177,6 @@ func instancesPage(total int, items ...any) map[string]any {
 	}
 }
 
-// instanceJSON builds an instance body shaped like the API's with
-// expand=labels,network (Discovery D, D-real-reads (a)). Values are examples
-// (SEC-007).
 func instanceJSON(n int) map[string]any {
 	id := fmt.Sprintf("00000000-0000-4000-8000-%012d", n)
 	return map[string]any{
@@ -346,8 +333,6 @@ func TestListInstancesDefaultPageSize(t *testing.T) {
 	}
 }
 
-// pagedServer serves total instances in pages, but lets a test override the
-// reported total and cut a page short.
 func pagedServer(total, reportedTotal, shortAt int) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /compute/v1/instances", func(w http.ResponseWriter, r *http.Request) {
@@ -408,7 +393,7 @@ func TestListInstancesShiftAndDuplicates(t *testing.T) {
 			if offset == 0 {
 				return instancesPage(4, instanceJSON(1), instanceJSON(2))
 			}
-			// VM 1 was deleted: everything shifted left and VM 3 is skipped.
+
 			return instancesPage(3, instanceJSON(4))
 		}},
 		{"offset ignored with total set", func(int) map[string]any {
@@ -482,9 +467,6 @@ func TestPaginate(t *testing.T) {
 }
 
 func TestListInstancesMalformedUpdatedAt(t *testing.T) {
-	// The SDK decodes updated_at into *time.Time: one malformed value fails
-	// the whole page, and so the whole listing (pinned behaviour, not worked
-	// around; D-044 makes a failed listing safe).
 	bad := instanceJSON(2)
 	bad["updated_at"] = "not-a-timestamp"
 	mux := http.NewServeMux()
@@ -506,7 +488,6 @@ func TestListInstancesMalformedUpdatedAt(t *testing.T) {
 func TestListInstancesWithoutLabelsOrNetwork(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /compute/v1/instances", func(w http.ResponseWriter, r *http.Request) {
-		// Keys whose value is null are omitted by the API (Discovery D).
 		writeJSON(w, http.StatusOK, instancesPage(1, map[string]any{
 			"id": "00000000-0000-4000-8000-000000000009", "name": "other", "state": "error",
 			"status": "creating_error_quota_vcpu", "created_at": "2026-01-02T03:04:05Z",
@@ -942,12 +923,8 @@ func TestCreateInstanceQuotaSlug(t *testing.T) {
 	}
 }
 
-// userDataWithEdgeCases ends with a newline (as cloud-init files do), and
-// carries non-ASCII characters and slashes, which encoders escape.
 const userDataWithEdgeCases = "#cloud-config\nruncmd:\n- echo 'configuração runner-token-<example>' > /etc/token\n"
 
-// pythonEscape renders s as Python's json.dumps does by default
-// (ensure_ascii), plus the "\/" escaping some encoders apply.
 func pythonEscape(s string) string {
 	b, err := json.Marshal(s)
 	if err != nil {
@@ -1185,7 +1162,6 @@ func TestInitLogs(t *testing.T) {
 func TestPublicIPs(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /network/v0/public_ips", func(w http.ResponseWriter, r *http.Request) {
-		// Both timestamp formats seen on the API (Discovery D).
 		writeJSON(w, http.StatusOK, map[string]any{"public_ips": []any{
 			map[string]any{
 				"id": "00000000-0000-4000-a000-000000000001", "external_id": nil,
@@ -1461,7 +1437,6 @@ func TestDefaultLimiterRate(t *testing.T) {
 func TestAPIKeyNeverLogged(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /compute/v1/instances/{id}", func(w http.ResponseWriter, r *http.Request) {
-		// A server that echoes the key back must not leak it either.
 		writeJSON(w, http.StatusBadRequest, exception("bad_request", "invalid key "+r.Header.Get("X-API-Key")))
 	})
 	mux.HandleFunc("GET /network/v0/public_ips", func(w http.ResponseWriter, r *http.Request) {
@@ -1506,8 +1481,6 @@ func TestAPIKeyNeverLogged(t *testing.T) {
 	}
 }
 
-// keyFragments returns every substring of the key of at least 6 characters
-// that is long enough to be a meaningful leak.
 func leaksKeyFragment(s string) bool {
 	for n := 6; n <= len(testAPIKey); n++ {
 		for i := 0; i+n <= len(testAPIKey); i++ {
@@ -1531,7 +1504,6 @@ func TestRedactBeforeTruncate(t *testing.T) {
 		}
 	}
 
-	// Same through the HTTP path, with the key straddling the cut point.
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /compute/v1/instances/{id}", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)

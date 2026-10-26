@@ -24,32 +24,25 @@ import (
 	"gitlab.com/codeinloop/fleeting-plugin-magalucloud/internal/mgcclient/fake"
 )
 
-// Fixtures: example UUIDs and RFC 5737 addresses only (SEC-007).
 const (
 	testPublicIP  = "198.51.100.20"
 	testPublicIP2 = "198.51.100.21"
 	otherPortID   = "00000000-0000-4000-9000-000000000999"
 )
 
-// t0 is the fixed time of the injected clocks.
 var t0 = time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC)
 
-// uuidRE is the shape of a Magalu VM ID (REQ-015, AC-011).
 var uuidRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
-// newLifecycleFake returns a fake whose clock is t0.
 func newLifecycleFake() *fake.API {
 	return &fake.API{Now: func() time.Time { return t0 }}
 }
 
-// advance moves the group's injected clock forward by d.
 func advance(g *InstanceGroup, d time.Duration) {
 	at := g.clock().Add(d)
 	g.now = func() time.Time { return at }
 }
 
-// initLifecycle returns a group initialized on f with cfg changed by mutate
-// and its log sink. The group's clock starts at t0; see advance.
 func initLifecycle(t *testing.T, f *fake.API, mutate func(*PluginConfig)) (*InstanceGroup, *syncBuffer) {
 	t.Helper()
 	cfg := validPluginConfig()
@@ -65,8 +58,6 @@ func initLifecycle(t *testing.T, f *fake.API, mutate func(*PluginConfig)) (*Inst
 	return g, buf
 }
 
-// update runs Update and returns what it reported, failing on a repeated ID
-// or an ID that is not a UUID (REQ-015).
 func update(t *testing.T, g *InstanceGroup) map[string]provider.State {
 	t.Helper()
 	got := map[string]provider.State{}
@@ -88,8 +79,6 @@ func update(t *testing.T, g *InstanceGroup) map[string]provider.State {
 	return got
 }
 
-// deleteCalls returns the IDs passed to DeleteInstance, failing when one was
-// not asked to release the public IP (REQ-005).
 func deleteCalls(t *testing.T, f *fake.API) []string {
 	t.Helper()
 	var ids []string
@@ -105,7 +94,6 @@ func deleteCalls(t *testing.T, f *fake.API) []string {
 	return ids
 }
 
-// callIDs returns the first argument of every call of method.
 func callIDs(f *fake.API, method string) []string {
 	var ids []string
 	for _, c := range f.Calls() {
@@ -146,9 +134,6 @@ func requireLogs(t *testing.T, logs string, needles ...string) {
 	}
 }
 
-// logEntries splits hclog text output into entries: hclog renders a
-// multi-line value on indented continuation lines, which stay with their
-// entry.
 func logEntries(logs string) []string {
 	var entries []string
 	for line := range strings.SplitSeq(logs, "\n") {
@@ -161,7 +146,6 @@ func logEntries(logs string) []string {
 	return entries
 }
 
-// logLine returns the first log entry containing every needle, or "".
 func logLine(logs string, needles ...string) string {
 	for _, line := range logEntries(logs) {
 		ok := true
@@ -178,9 +162,6 @@ func logLine(logs string, needles ...string) string {
 	return ""
 }
 
-// D-024, REQ-006, REQ-009, REQ-010: every precedence row through Update, with
-// the delete it triggers. Non-members in deletable conditions are neither
-// reported nor deleted (SEC-003, AC-004).
 func TestUpdateStateMapping(t *testing.T) {
 	rows := []struct {
 		state, status string
@@ -188,18 +169,17 @@ func TestUpdateStateMapping(t *testing.T) {
 		want          provider.State
 		deleted       bool
 	}{
-		// Rule 1.
 		{"deleted", "deleted", 0, provider.StateDeleted, false},
 		{"running", "deleted", 0, provider.StateDeleted, false},
-		// Rule 3: creation errors, whatever their age.
+
 		{"new", "creating_error_quota_vcpu", 0, provider.StateDeleting, true},
 		{"new", "creating_network_error", time.Minute, provider.StateDeleting, true},
 		{"new", "creating_error_capacity", 0, provider.StateDeleting, true},
 		{"new", "creating_error", 0, provider.StateDeleting, true},
-		// Rule 4.
+
 		{"running", "deleting_pending", 0, provider.StateDeleting, false},
 		{"running", "deleting", 0, provider.StateDeleting, false},
-		// Rule 5: within and beyond creation_timeout (5m by default).
+
 		{"new", "provisioning", time.Minute, provider.StateCreating, false},
 		{"new", "creating", 5 * time.Minute, provider.StateCreating, false},
 		{"running", "starting_pending", time.Minute, provider.StateCreating, false},
@@ -207,9 +187,9 @@ func TestUpdateStateMapping(t *testing.T) {
 		{"new", "completed", time.Minute, provider.StateCreating, false},
 		{"new", "provisioning", 5*time.Minute + time.Second, provider.StateDeleting, true},
 		{"running", "starting", time.Hour, provider.StateDeleting, true},
-		// Rule 6.
+
 		{"running", "completed", time.Hour, provider.StateRunning, false},
-		// Rule 7.
+
 		{"stopped", "completed", time.Hour, provider.StateRunning, false},
 		{"error", "completed", time.Hour, provider.StateRunning, false},
 		{"suspended", "completed", time.Hour, provider.StateRunning, false},
@@ -232,7 +212,7 @@ func TestUpdateStateMapping(t *testing.T) {
 			Labels: []string{groupLabel}, CreatedAt: t0.Add(-r.age),
 		})
 	}
-	// Non-members that a member would be deleted for (SEC-003, AC-004).
+
 	old := t0.Add(-time.Hour)
 	foreign := []string{
 		f.AddInstance(mgcclient.Instance{Name: "ci-f0000001", State: "new", Status: "creating_error_quota_vcpu", CreatedAt: old}),
@@ -273,17 +253,11 @@ func TestUpdateStateMapping(t *testing.T) {
 		t.Errorf("self-deletion set %v, want %v", sd, wantDeleted)
 	}
 
-	// D-024 rule 7: unknown literals warn.
 	if line := logLine(buf.String(), "[WARN]", "unknown state or status", "some_future_literal"); line == "" {
 		t.Errorf("no warn for the unknown literal:\n%s", buf.String())
 	}
 }
 
-// D-024 rules 2 and 3, REQ-010, D-032: a creation error is logged with its
-// slug, deleted and kept in the self-deletion set; it is reported deleting
-// (D-058) while the delete is in progress, the delete is re-issued when its
-// status shows none and the D-061 backoff has passed, and the entry is pruned
-// once the VM is gone.
 func TestUpdateSelfDeletionLifecycle(t *testing.T) {
 	f := newLifecycleFake()
 	f.SoftDelete = true
@@ -292,7 +266,6 @@ func TestUpdateSelfDeletionLifecycle(t *testing.T) {
 	running := f.AddInstanceIn("ci-89abcdef", fake.StateRunning, fake.StatusCompleted, groupLabel)
 	g, buf := initLifecycle(t, f, nil)
 
-	// Update 1: rule 3.
 	if got := update(t, g); got[id] != provider.StateDeleting || got[running] != provider.StateRunning {
 		t.Fatalf("update 1 = %v", got)
 	}
@@ -308,7 +281,6 @@ func TestUpdateSelfDeletionLifecycle(t *testing.T) {
 		t.Fatalf("self-deletion set = %v", sd)
 	}
 
-	// Update 2: rule 2 with a delete in progress, no new delete.
 	if got := update(t, g); got[id] != provider.StateDeleting {
 		t.Fatalf("update 2 = %v", got)
 	}
@@ -316,8 +288,6 @@ func TestUpdateSelfDeletionLifecycle(t *testing.T) {
 		t.Fatalf("update 2 deleted again: %d deletes", n)
 	}
 
-	// Update 3: rule 2 wins over rule 7; the delete is re-issued once the
-	// D-061 backoff has passed.
 	f.SetStatus(id, fake.StateRunning, "deleting_error")
 	advance(g, reissueBackoff)
 	if got := update(t, g); got[id] != provider.StateDeleting {
@@ -328,13 +298,11 @@ func TestUpdateSelfDeletionLifecycle(t *testing.T) {
 	}
 	requireLogs(t, buf.String(), "re-issuing delete")
 
-	// Update 4: rule 1 still wins over rule 2.
 	f.SetStatus(id, fake.StateDeleted, "deleted")
 	if got := update(t, g); got[id] != provider.StateDeleted {
 		t.Fatalf("update 4 = %v", got)
 	}
 
-	// Update 5: gone, not reported, pruned.
 	f.Purge(id)
 	if got := update(t, g); len(got) != 1 || got[running] != provider.StateRunning {
 		t.Fatalf("update 5 = %v", got)
@@ -347,9 +315,6 @@ func TestUpdateSelfDeletionLifecycle(t *testing.T) {
 	}
 }
 
-// REL-004, D-024: a failed self-delete is logged, the VM still enters the
-// self-deletion set, the other VMs are still handled, and the next Update
-// re-issues the delete. A 404 is success.
 func TestUpdateSelfDeleteFailure(t *testing.T) {
 	f := newLifecycleFake()
 	failing := f.AddInstanceIn(memberName, "new", "creating_error", groupLabel)
@@ -378,8 +343,6 @@ func TestUpdateSelfDeleteFailure(t *testing.T) {
 		t.Errorf("a 404 was logged as a failure: %s", line)
 	}
 
-	// The failing VM still shows a creation error status: re-issue after
-	// the D-061 backoff.
 	f.FailFor(fake.MethodDeleteInstance, failing, nil)
 	advance(g, reissueBackoff)
 	if got := update(t, g); got[failing] != provider.StateDeleting {
@@ -390,18 +353,16 @@ func TestUpdateSelfDeleteFailure(t *testing.T) {
 	}
 }
 
-// REQ-009, AC-006, D-055: a creation timeout logs the redacted tail of the
-// boot log, then deletes the VM.
 func TestUpdateTimeoutLogsRedactedInitLogs(t *testing.T) {
 	f := newLifecycleFake()
 	id := f.AddInstance(mgcclient.Instance{Name: memberName, State: "new", Status: "provisioning",
 		Labels: []string{groupLabel}, CreatedAt: t0.Add(-10 * time.Minute)})
 	f.SetInitLogs(id,
 		"cloud-init v. 24.1 running 'init' at boot",
-		"  runner_token: USERDATA-AC008-marker", // echo of a user_data line
-		"partial echo: token: USERD...",         // 8+ byte run of a user_data line
-		"header X-API-Key: "+providerAPIKey,     // the API key
-		"short: runner_t",                       // a run of exactly 8 bytes
+		"  runner_token: USERDATA-AC008-marker",
+		"partial echo: token: USERD...",
+		"header X-API-Key: "+providerAPIKey,
+		"short: runner_t",
 		"cloud-init finished at boot",
 	)
 	g, buf := initLifecycle(t, f, func(c *PluginConfig) { c.UserDataFile = providerUserDataFn })
@@ -436,7 +397,6 @@ func TestUpdateTimeoutLogsRedactedInitLogs(t *testing.T) {
 	}
 }
 
-// D-055, D-057, D-060: the redaction rules on their own.
 func TestRedactor(t *testing.T) {
 	ud := base64.StdEncoding.EncodeToString([]byte("#cloud-config\n   write_files: secret-abc\nab\n" +
 		"key:        value\n" +
@@ -452,22 +412,22 @@ func TestRedactor(t *testing.T) {
 	}{
 		{"ok line", false},
 		{"contains the key " + key + " here", true},
-		{"key prefix " + key[:18], true},       // 18-byte key prefix (D-060)
-		{"key prefix " + key[:12] + "!", true}, // 12-byte window (D-060)
+		{"key prefix " + key[:18], true},
+		{"key prefix " + key[:12] + "!", true},
 		{"key prefix " + key[:11] + "!", false},
-		{"x secret-a y", true},  // 8-byte run of a user_data line
-		{"xsecret-y", false},    // shares 7 bytes only
-		{"#cloud-config", true}, // a whole user_data line
+		{"x secret-a y", true},
+		{"xsecret-y", false},
+		{"#cloud-config", true},
 		{"ab ab ab ab ab", false},
-		{"   write_", false},                      // leading indentation is not part of a run
-		{"user_data b64 " + ud[4:22], true},       // 18-byte base64 echo (D-060)
-		{"user_data b64 " + ud[4:20] + "!", true}, // exactly 16 bytes
-		// Whitespace-only windows never count (D-057).
+		{"   write_", false},
+		{"user_data b64 " + ud[4:22], true},
+		{"user_data b64 " + ud[4:20] + "!", true},
+
 		{"ci-info: |  eth0  |        True        |", false},
 		{"ci-info: |\t\t\t\t\t\t\t\t|", false},
 		{"ci-info: | \t \t \t \t \t|", false},
 		{"zz          zz", false},
-		// A real echo of the same lines still is.
+
 		{"key:        value", true},
 		{"tabbed:\t\t\t\t\t\t\t\tvalue2", true},
 		{"mixed: \t \t \t \t \tvalue3", true},
@@ -483,20 +443,18 @@ func TestRedactor(t *testing.T) {
 		}
 	}
 
-	// No API key and no user_data: nothing to redact.
 	if got := newRedactor("", "").initLogs([]string{"a", ""}); !slices.Equal(got, []string{"a", ""}) {
 		t.Errorf("initLogs without secrets = %q", got)
 	}
-	// A key shorter than a window is still matched whole.
+
 	if got := newRedactor("short", "").redact("has short in it"); got != redactedMarker {
 		t.Errorf("short key not redacted: %q", got)
 	}
-	// Undecodable user_data contributes only its base64 windows.
+
 	if got := newRedactor("", "!!!").redact("plain text line"); got != "plain text line" {
 		t.Errorf("redact with bad base64 = %q", got)
 	}
 
-	// At most the last 50 lines.
 	many := make([]string, 60)
 	for i := range many {
 		many[i] = fmt.Sprintf("boot-line-%03d", i)
@@ -507,8 +465,6 @@ func TestRedactor(t *testing.T) {
 	}
 }
 
-// D-060, REQ-010: the asynchronous error slug and message of an instance
-// are redacted like the boot log before they are logged.
 func TestUpdateCreationErrorRedacted(t *testing.T) {
 	f := newLifecycleFake()
 	echo := f.AddInstanceIn(memberName, "new", "creating_error", groupLabel)
@@ -537,8 +493,6 @@ func TestUpdateCreationErrorRedacted(t *testing.T) {
 	}
 }
 
-// REQ-009: more than 50 boot log lines are cut to the last 50, and a boot
-// log that cannot be read only warns; the VM is deleted either way.
 func TestUpdateTimeoutInitLogsLimits(t *testing.T) {
 	f := newLifecycleFake()
 	old := t0.Add(-time.Hour)
@@ -574,7 +528,6 @@ func TestUpdateTimeoutInitLogsLimits(t *testing.T) {
 	}
 }
 
-// D-039: a missing created_at keeps the VM creating, with a warning.
 func TestUpdateMissingCreatedAt(t *testing.T) {
 	f := newLifecycleFake()
 	g, buf := initLifecycle(t, f, nil)
@@ -594,8 +547,6 @@ func TestUpdateMissingCreatedAt(t *testing.T) {
 	}
 }
 
-// D-044: a listing error fails the Update before any VM is reported or
-// touched.
 func TestUpdateListingError(t *testing.T) {
 	f := newLifecycleFake()
 	f.AddInstanceIn(memberName, "new", "creating_error", groupLabel)
@@ -615,7 +566,6 @@ func TestUpdateListingError(t *testing.T) {
 	}
 }
 
-// CST-003: every Update logs the count and the IDs of the group VMs at info.
 func TestUpdateInventoryLog(t *testing.T) {
 	f := newLifecycleFake()
 	a := f.AddInstanceIn(memberName, fake.StateRunning, fake.StatusCompleted, groupLabel)
@@ -645,14 +595,12 @@ func TestUpdateInventoryLog(t *testing.T) {
 	}
 }
 
-// D-023, D-054, D-041: every branch of the public IP check, triggered by a
-// Decrease and by a self-deletion.
 func TestPublicIPCheck(t *testing.T) {
 	triggers := []struct {
 		name string
-		// seed adds the VM, whose public IPv4 is testPublicIP.
+
 		status string
-		// run deletes it and returns after the Update in which it is gone.
+
 		run func(t *testing.T, g *InstanceGroup, f *fake.API, id string)
 	}{
 		{
@@ -674,7 +622,7 @@ func TestPublicIPCheck(t *testing.T) {
 				if got := update(t, g); got[id] != provider.StateDeleting {
 					t.Fatalf("self-deleting Update = %v", got)
 				}
-				// The VM was still listed: nothing to check yet.
+
 				if f.CallCount(fake.MethodListPublicIPs) != before {
 					t.Fatal("public IPs listed while the VM was still listed")
 				}
@@ -684,14 +632,13 @@ func TestPublicIPCheck(t *testing.T) {
 
 	branches := []struct {
 		name string
-		// seed prepares the public IPs and failures.
+
 		seed func(f *fake.API) string
-		// wantDeleted is whether the public IP is deleted by the check.
+
 		wantDeleted bool
-		// wantPending is whether the entry is still pending after the
-		// first check.
+
 		wantPending bool
-		// wantLog is a level and message part of the check's log.
+
 		wantLog []string
 	}{
 		{
@@ -751,7 +698,7 @@ func TestPublicIPCheck(t *testing.T) {
 				f := newLifecycleFake()
 				id := f.AddInstance(mgcclient.Instance{Name: memberName, State: fake.StateRunning,
 					Status: tr.status, Labels: []string{groupLabel}, PublicIPv4: testPublicIP})
-				// An unrelated public IP of the tenant is never touched.
+
 				unrelated := f.AddPublicIP(mgcclient.PublicIP{Address: testPublicIP2})
 				g, buf := initLifecycle(t, f, nil)
 
@@ -765,7 +712,7 @@ func TestPublicIPCheck(t *testing.T) {
 
 				ipID := br.seed(f)
 				before := f.CallCount(fake.MethodListPublicIPs)
-				update(t, g) // the VM is gone: check
+				update(t, g)
 				if n := f.CallCount(fake.MethodListPublicIPs) - before; n != 1 {
 					t.Errorf("ListPublicIPs called %d times, want 1", n)
 				}
@@ -789,7 +736,6 @@ func TestPublicIPCheck(t *testing.T) {
 				}
 
 				if br.wantPending {
-					// The next Update finishes the job.
 					update(t, g)
 					if len(pendingIPs(g)) != 0 {
 						t.Errorf("still pending after retry: %v", pendingIPs(g))
@@ -798,7 +744,7 @@ func TestPublicIPCheck(t *testing.T) {
 						t.Errorf("leaked public IP %s not deleted on retry", ipID)
 					}
 				}
-				// Nothing pending: no more public IP listings.
+
 				before = f.CallCount(fake.MethodListPublicIPs)
 				update(t, g)
 				if f.CallCount(fake.MethodListPublicIPs) != before {
@@ -809,8 +755,6 @@ func TestPublicIPCheck(t *testing.T) {
 	}
 }
 
-// D-023: several pending public IPs share a single listing per Update; a VM
-// without a public IP records nothing.
 func TestPublicIPCheckOneListing(t *testing.T) {
 	f := newLifecycleFake()
 	a := f.AddInstance(mgcclient.Instance{Name: memberName, State: fake.StateRunning, Status: fake.StatusCompleted,
@@ -837,9 +781,6 @@ func TestPublicIPCheckOneListing(t *testing.T) {
 	}
 }
 
-// REQ-004, D-027, D-030, D-037: every created VM gets the configured
-// request, a group name and the group label first, and is then seen by
-// Update as a member.
 func TestIncreaseSuccess(t *testing.T) {
 	f := newLifecycleFake()
 	g, buf := initLifecycle(t, f, func(c *PluginConfig) {
@@ -904,8 +845,6 @@ func TestIncreaseSuccess(t *testing.T) {
 	}
 }
 
-// A failure that is not quota or capacity is logged with its slug, and it
-// pauses new creations: the rest of the call is not sent.
 func TestIncreasePartialFailure(t *testing.T) {
 	f := newLifecycleFake()
 	f.FailNext(fake.MethodCreateInstance, fake.APIError(500, "internal_error"))
@@ -923,8 +862,6 @@ func TestIncreasePartialFailure(t *testing.T) {
 	}
 }
 
-// D-053, AC-005, REQ-010: the first quota or capacity error stops the
-// remaining creations of the call.
 func TestIncreaseQuotaStops(t *testing.T) {
 	for _, slug := range []string{"create_error_quota_vcpu", "creating_error_capacity", "quota_exceeded"} {
 		t.Run(slug, func(t *testing.T) {
@@ -957,9 +894,6 @@ func TestIncreaseQuotaStops(t *testing.T) {
 	}
 }
 
-// A failed create pauses new creations for creationPause. The warning names
-// the failure; every Increase until the pause ends sends nothing and says
-// why; creates work again once it is over.
 func TestCreationPauseAfterFailedCreate(t *testing.T) {
 	f := newLifecycleFake()
 	f.FailNext(fake.MethodCreateInstance, fake.APIError(500, "create_instance.error"))
@@ -992,8 +926,6 @@ func TestCreationPauseAfterFailedCreate(t *testing.T) {
 	}
 }
 
-// A VM that Update finds in a creation error pauses new creations; the
-// warning names the VM, its status and its error slug.
 func TestCreationPauseAfterCreationError(t *testing.T) {
 	f := newLifecycleFake()
 	failed := f.AddInstanceIn(memberName, "new", "creating_error", groupLabel)
@@ -1017,18 +949,16 @@ func TestCreationPauseAfterCreationError(t *testing.T) {
 	}
 }
 
-// A new failure restarts the pause from its own time; the same failed VM
-// seen again by later Updates, still listed, does not.
 func TestCreationPauseRestarts(t *testing.T) {
 	f := newLifecycleFake()
 	failed := f.AddInstanceIn(memberName, "new", "creating_error", groupLabel)
-	f.FailFor(fake.MethodDeleteInstance, failed, fake.APIError(500, "internal")) // stays listed in its error
+	f.FailFor(fake.MethodDeleteInstance, failed, fake.APIError(500, "internal"))
 	g, buf := initLifecycle(t, f, nil)
 	ctx := context.Background()
 
-	update(t, g) // pause until t0+1m
+	update(t, g)
 	advance(g, 30*time.Second)
-	update(t, g) // the same VM: no new pause
+	update(t, g)
 	if c := strings.Count(buf.String(), "pausing new creations"); c != 1 {
 		t.Errorf("%d pause warnings after seeing the same VM twice, want 1", c)
 	}
@@ -1043,7 +973,7 @@ func TestCreationPauseRestarts(t *testing.T) {
 	}
 	advance(g, 40*time.Second)
 	f.AddInstanceIn("ci-0badf00d", "new", "creating_error", groupLabel)
-	update(t, g) // a new failure 40s into the pause restarts it
+	update(t, g)
 	advance(g, 59*time.Second)
 	if n, err := g.Increase(ctx, 1); n != 0 || !errors.Is(err, errCreationsPaused) {
 		t.Errorf("Increase 59s after the restart = %d, %v; want the pause", n, err)
@@ -1057,9 +987,6 @@ func TestCreationPauseRestarts(t *testing.T) {
 	}
 }
 
-// A restart whose clock reads earlier than the failure that started the
-// running pause, as an Update that read its clock before an Increase failed,
-// never shortens it.
 func TestCreationPauseRestartNeverShortens(t *testing.T) {
 	f := newLifecycleFake()
 	f.FailNext(fake.MethodCreateInstance, fake.APIError(500, "create_instance.error"))
@@ -1067,12 +994,12 @@ func TestCreationPauseRestartNeverShortens(t *testing.T) {
 	ctx := context.Background()
 
 	advance(g, 30*time.Second)
-	if n, _ := g.Increase(ctx, 1); n != 0 { // paused until t0+90s
+	if n, _ := g.Increase(ctx, 1); n != 0 {
 		t.Fatal("a failing create was accepted")
 	}
 	g.now = func() time.Time { return t0 }
 	f.AddInstanceIn(memberName, "new", "creating_error", groupLabel)
-	update(t, g) // a new failure seen at t0 would end its pause at t0+60s
+	update(t, g)
 	g.now = func() time.Time { return t0.Add(80 * time.Second) }
 	if n, err := g.Increase(ctx, 1); n != 0 || !errors.Is(err, errCreationsPaused) {
 		t.Errorf("Increase at t0+80s = %d, %v; want the pause that ends at t0+90s", n, err)
@@ -1083,8 +1010,6 @@ func TestCreationPauseRestartNeverShortens(t *testing.T) {
 	}
 }
 
-// A create cut short by the caller's own cancellation is not a creation
-// failure: it starts no pause.
 func TestCreationPauseNotOnCancel(t *testing.T) {
 	f := newLifecycleFake()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1106,7 +1031,6 @@ func TestCreationPauseNotOnCancel(t *testing.T) {
 	}
 }
 
-// Increase and Update may run at the same time: the pause is shared safely.
 func TestCreationPauseConcurrent(t *testing.T) {
 	f := newLifecycleFake()
 	f.AddInstanceIn(memberName, "new", "creating_error", groupLabel)
@@ -1126,8 +1050,6 @@ func TestCreationPauseConcurrent(t *testing.T) {
 	}
 }
 
-// D-028: an ambiguous create error counts as not accepted; the VM that was
-// created anyway shows up in the next Update by name and label.
 func TestIncreaseAmbiguousError(t *testing.T) {
 	f := newLifecycleFake()
 	f.CreateInstanceFunc = func(_ context.Context, req mgcclient.CreateRequest) (string, error) {
@@ -1151,8 +1073,6 @@ func TestIncreaseAmbiguousError(t *testing.T) {
 	}
 }
 
-// A cancelled context and a failing name source end Increase without
-// hanging (AC-005).
 func TestIncreaseErrors(t *testing.T) {
 	t.Run("cancelled context", func(t *testing.T) {
 		f := newLifecycleFake()
@@ -1185,7 +1105,6 @@ func TestIncreaseErrors(t *testing.T) {
 	})
 }
 
-// REQ-005, D-054, REL-004, SEC-003, AC-004: each ID on its own.
 func TestDecrease(t *testing.T) {
 	f := newLifecycleFake()
 	withIP := f.AddInstance(mgcclient.Instance{Name: memberName, State: fake.StateRunning, Status: fake.StatusCompleted,
@@ -1216,7 +1135,6 @@ func TestDecrease(t *testing.T) {
 		}
 	}
 
-	// Non-members are never deleted (SEC-003, AC-004).
 	deleted := deleteCalls(t, f)
 	for _, id := range []string{noLabel, otherGroup, missing, readErr} {
 		if slices.Contains(deleted, id) {
@@ -1235,7 +1153,6 @@ func TestDecrease(t *testing.T) {
 		t.Errorf("no error log for the failed delete:\n%s", buf.String())
 	}
 
-	// D-023: only the public IP of a VM that has one is recorded.
 	if p := pendingIPs(g); len(p) != 1 || p[withIP] != testPublicIP {
 		t.Errorf("pending = %v, want %s of %s", p, testPublicIP, withIP)
 	}
@@ -1248,19 +1165,17 @@ func TestDecrease(t *testing.T) {
 	}
 }
 
-// AC-004, SEC-003: VMs outside the group, in every condition a member would
-// be deleted for, survive Update, Increase and Decrease.
 func TestNonMembersNeverDeleted(t *testing.T) {
 	f := newLifecycleFake()
 	old := t0.Add(-time.Hour)
 	foreign := make([]string, 0, 6)
 	for i, inst := range []mgcclient.Instance{
-		{Name: "ci-c0000001", State: "new", Status: "creating_error_quota_vcpu"},                                 // no label
-		{Name: "ci-c0000002", State: "new", Status: "provisioning"},                                              // no label, timed out
-		{Name: "ci-c0000003", State: "running", Status: "completed", Labels: []string{"fleeting-group-cix"}},     // other label
-		{Name: "ci-arm-c0000004", State: "new", Status: "creating_error", Labels: []string{groupLabel}},          // other name
-		{Name: "ci-C0000005", State: "new", Status: "provisioning", Labels: []string{groupLabel}},                // uppercase
-		{Name: "ci-c0000006", State: "running", Status: "deleting_error", Labels: []string{"Fleeting-Group-ci"}}, // case
+		{Name: "ci-c0000001", State: "new", Status: "creating_error_quota_vcpu"},
+		{Name: "ci-c0000002", State: "new", Status: "provisioning"},
+		{Name: "ci-c0000003", State: "running", Status: "completed", Labels: []string{"fleeting-group-cix"}},
+		{Name: "ci-arm-c0000004", State: "new", Status: "creating_error", Labels: []string{groupLabel}},
+		{Name: "ci-C0000005", State: "new", Status: "provisioning", Labels: []string{groupLabel}},
+		{Name: "ci-c0000006", State: "running", Status: "deleting_error", Labels: []string{"Fleeting-Group-ci"}},
 	} {
 		inst.CreatedAt = old
 		inst.PublicIPv4 = fmt.Sprintf("203.0.113.%d", i+1)
@@ -1271,7 +1186,7 @@ func TestNonMembersNeverDeleted(t *testing.T) {
 
 	got := update(t, g)
 	update(t, g)
-	advance(g, creationPause) // the member's creation error paused creations
+	advance(g, creationPause)
 	if _, err := g.Increase(context.Background(), 1); err != nil {
 		t.Fatalf("Increase() = %v", err)
 	}
@@ -1297,9 +1212,6 @@ func TestNonMembersNeverDeleted(t *testing.T) {
 	}
 }
 
-// AC-007, CST-001: across the whole lifecycle the plugin never calls a
-// suspend, stop or start action; the API has none, so every call made must
-// be one of the known methods.
 func TestNeverSuspendsOrStops(t *testing.T) {
 	f := newLifecycleFake()
 	f.SoftDelete = true
@@ -1343,9 +1255,6 @@ func TestNeverSuspendsOrStops(t *testing.T) {
 	}
 }
 
-// AC-008, SEC-001, SEC-002: Update, Increase and Decrease never log the API
-// key or the user_data, even when the boot log, a creation error or an API
-// error echoes them.
 func TestNoSecretsInLifecycleLogs(t *testing.T) {
 	f := newLifecycleFake()
 	timedOut := f.AddInstance(mgcclient.Instance{Name: memberName, State: "new", Status: "provisioning",
@@ -1369,8 +1278,7 @@ func TestNoSecretsInLifecycleLogs(t *testing.T) {
 	errs := make([]error, 0, 8)
 
 	update(t, g)
-	// Each creation failure pauses new creations: the failed VM above, then
-	// each failed create.
+
 	advance(g, creationPause)
 	_, err := g.Increase(ctx, 3)
 	errs = append(errs, err)
@@ -1379,7 +1287,7 @@ func TestNoSecretsInLifecycleLogs(t *testing.T) {
 	errs = append(errs, err)
 	_, err = g.Decrease(ctx, []string{running, fake.ExampleID(404)})
 	errs = append(errs, err)
-	update(t, g) // public IP check of the timed out VM
+	update(t, g)
 	f.FailNext(fake.MethodListInstances, fake.APIError(503, "unavailable"))
 	errs = append(errs, g.Update(ctx, func(string, provider.State) {}))
 
@@ -1401,7 +1309,6 @@ func TestNoSecretsInLifecycleLogs(t *testing.T) {
 	}
 }
 
-// The default clock is time.Now.
 func TestClockDefault(t *testing.T) {
 	g := &InstanceGroup{}
 	if d := time.Since(g.clock()); d < 0 || d > time.Minute {
@@ -1409,8 +1316,6 @@ func TestClockDefault(t *testing.T) {
 	}
 }
 
-// D-030, CST-002: associate_public_ip is sent exactly as configured, an
-// explicit false by default.
 func TestIncreaseAssociatePublicIP(t *testing.T) {
 	for _, want := range []bool{false, true} {
 		t.Run(fmt.Sprint(want), func(t *testing.T) {
@@ -1434,7 +1339,6 @@ func TestIncreaseAssociatePublicIP(t *testing.T) {
 	}
 }
 
-// failOnceReader fails its first read and then delegates.
 type failOnceReader struct {
 	failed bool
 	r      io.Reader
@@ -1448,7 +1352,6 @@ func (f *failOnceReader) Read(p []byte) (int, error) {
 	return f.r.Read(p)
 }
 
-// A failure to name one VM does not stop the other creations of the call.
 func TestIncreaseNameFailureContinues(t *testing.T) {
 	f := newLifecycleFake()
 	g := newTestGroup(f, validPluginConfig())
@@ -1465,8 +1368,6 @@ func TestIncreaseNameFailureContinues(t *testing.T) {
 	}
 }
 
-// D-023, D-059: the re-issue path of rule 2 records the public IP and the
-// VM created_at too.
 func TestUpdateReissueRecordsPublicIP(t *testing.T) {
 	f := newLifecycleFake()
 	created := t0.Add(-2 * time.Minute)
@@ -1478,7 +1379,7 @@ func TestUpdateReissueRecordsPublicIP(t *testing.T) {
 	update(t, g)
 	g.tracker.dropIP(id)
 	advance(g, reissueBackoff)
-	update(t, g) // rule 2: re-issue
+	update(t, g)
 	g.tracker.mu.Lock()
 	p, ok := g.tracker.pendingIPs[id]
 	g.tracker.mu.Unlock()
@@ -1490,9 +1391,6 @@ func TestUpdateReissueRecordsPublicIP(t *testing.T) {
 	}
 }
 
-// D-059, SEC-003: a matching unattached public IP is deleted only when its
-// created_at is within 10 minutes of the VM's; otherwise, or without both
-// timestamps, it is left alone and the pending entry is dropped with a warn.
 func TestPublicIPCheckCreatedAtWindow(t *testing.T) {
 	cases := []struct {
 		name          string
@@ -1540,7 +1438,6 @@ func TestPublicIPCheckCreatedAtWindow(t *testing.T) {
 	}
 }
 
-// waitFor polls cond every few milliseconds until it holds or 5s pass.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -1552,11 +1449,6 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// D-058, AC-002, AC-005: driven by the real fleeting provisioner, a VM that
-// is first seen already in creating_error_* consumes its pending request, so
-// the runner keeps creating VMs after more than max_size such failures.
-// Reported as timeout, each one would have left a phantom pending request
-// (provisioner.go:297-301) until Increase was never called again.
 func TestProvisionerCreationErrorConsumesPending(t *testing.T) {
 	f := newLifecycleFake()
 	f.CreateInstanceFunc = func(_ context.Context, req mgcclient.CreateRequest) (string, error) {
@@ -1568,9 +1460,7 @@ func TestProvisionerCreationErrorConsumesPending(t *testing.T) {
 	cfg := validPluginConfig()
 	cfg.MaxSize = 3
 	g := newTestGroup(f, cfg)
-	// Each creation error pauses new creations: every round starts once the
-	// pause is over. The provisioner reads the clock from its own
-	// goroutines, so it is atomic.
+
 	var elapsed atomic.Int64
 	g.now = func() time.Time { return t0.Add(time.Duration(elapsed.Load())) }
 	p, err := fleeting.Init(context.Background(), hclog.NewNullLogger(), g,
@@ -1583,7 +1473,7 @@ func TestProvisionerCreationErrorConsumesPending(t *testing.T) {
 	}
 	defer p.Shutdown(context.Background())
 
-	const rounds = 5 // more than max_size
+	const rounds = 5
 	for round := 1; round <= rounds; round++ {
 		elapsed.Add(int64(creationPause))
 		p.Request(1)
@@ -1606,13 +1496,10 @@ func TestProvisionerCreationErrorConsumesPending(t *testing.T) {
 	}
 }
 
-// D-061: a self-deleted VM stuck in deleting_error, seen by Updates 2s
-// apart, gets at most one re-issued delete per 60s, counted from the first
-// delete; it is reported deleting all along, and pruning drops its entry.
 func TestUpdateReissueBackoff(t *testing.T) {
 	f := newLifecycleFake()
 	id := f.AddInstanceIn(memberName, "new", "creating_error", groupLabel)
-	f.FailFor(fake.MethodDeleteInstance, id, fake.APIError(500, "internal")) // stays listed
+	f.FailFor(fake.MethodDeleteInstance, id, fake.APIError(500, "internal"))
 	g, _ := initLifecycle(t, f, nil)
 	deletes := func() int { return len(deleteCalls(t, f)) }
 
@@ -1621,7 +1508,6 @@ func TestUpdateReissueBackoff(t *testing.T) {
 	}
 	f.SetStatus(id, fake.StateRunning, "deleting_error")
 
-	// 2s steps up to 58s after the first delete: no re-issue.
 	for elapsed := 2 * time.Second; elapsed < reissueBackoff; elapsed += 2 * time.Second {
 		advance(g, 2*time.Second)
 		if got := update(t, g); got[id] != provider.StateDeleting {
@@ -1632,14 +1518,12 @@ func TestUpdateReissueBackoff(t *testing.T) {
 		}
 	}
 
-	// 60s after the first delete: exactly one re-issue.
 	advance(g, 2*time.Second)
 	update(t, g)
 	if deletes() != 2 {
 		t.Fatalf("at 60s: %d deletes, want one re-issue", deletes())
 	}
 
-	// The next minute of 2s Updates: none until 60s after the re-issue.
 	for range 29 {
 		advance(g, 2*time.Second)
 		update(t, g)
@@ -1653,7 +1537,6 @@ func TestUpdateReissueBackoff(t *testing.T) {
 		t.Fatalf("%d deletes 60s after the re-issue, want 3", deletes())
 	}
 
-	// Pruning drops the entry and its timestamp.
 	f.Purge(id)
 	update(t, g)
 	g.tracker.mu.Lock()
@@ -1663,14 +1546,12 @@ func TestUpdateReissueBackoff(t *testing.T) {
 	if ok || n != 0 {
 		t.Fatalf("self-deletion entry not pruned: %d entries", n)
 	}
-	// A VM never self-deleted is never due.
+
 	if g.tracker.reissueDue(id, t0.Add(time.Hour)) {
 		t.Error("reissueDue true for a VM outside the set")
 	}
 }
 
-// SEC-001, D-037: no fmt verb or hclog format renders the API key or a
-// secret window held by a redactor, by value or by pointer.
 func TestRedactorRenderingRedacted(t *testing.T) {
 	ud := base64.StdEncoding.EncodeToString([]byte(providerUserData))
 	r := newRedactor(providerAPIKey, ud)
@@ -1700,7 +1581,7 @@ func TestRedactorRenderingRedacted(t *testing.T) {
 	if got := fmt.Sprintf("%q", r); got != `"`+redactedRedactor+`"` {
 		t.Errorf("%%q = %s", got)
 	}
-	// The redaction itself still works through the value receivers.
+
 	if got := r.redact("x " + providerAPIKey[:14]); got != redactedMarker {
 		t.Errorf("redact = %q", got)
 	}

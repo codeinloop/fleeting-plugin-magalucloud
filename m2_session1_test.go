@@ -31,8 +31,6 @@ import (
 	"gitlab.com/codeinloop/fleeting-plugin-magalucloud/internal/mgcclient"
 )
 
-// Session 1 timings. Every wait has a bound; the watchdog covers the
-// go test -timeout.
 const (
 	m2StatePoll       = 2 * time.Second
 	m2SlowPoll        = 10 * time.Second
@@ -46,10 +44,6 @@ const (
 	m2CreationTimeout = "10m"
 )
 
-// m2Session1WorstCase is the sum of the bounded waits of session 1, in
-// order: T02 (listing, create), T05 (delete, IP detach, IP check), T03
-// (snapshot, restore), T04 (decoy create, delete), T02 end (delete, IP) and
-// the teardown (snapshot, security group).
 const m2Session1WorstCase = m2ListedWait + m2CreateWait +
 	m2DeleteWait + 2*m2PublicIPWait +
 	m2SnapshotWait + m2RestoreWait +
@@ -57,25 +51,15 @@ const m2Session1WorstCase = m2ListedWait + m2CreateWait +
 	m2DeleteWait + m2PublicIPWait +
 	m2DeleteWait + m2SGDeleteWait
 
-// m2Session1Margin is kept on top of the worst case before the -timeout
-// deadline, for the session cleanup itself.
 const m2Session1Margin = 15 * time.Minute
 
-// m2Session1Need is the least time to the -timeout deadline that session 1
-// starts with. The tests against the fake tenant, where nothing waits, set
-// it to zero.
 var m2Session1Need = m2Session1WorstCase + m2Session1Margin
 
-// m2ListedFor and m2ListedPoll pace T02's wait for the plugin's VMs to show
-// in the listing. The fake tenant shortens them.
 var (
 	m2ListedFor  = m2ListedWait
 	m2ListedPoll = m2StatePoll
 )
 
-// m2CheckDeadline refuses to start what when the go test -timeout deadline
-// is closer than need: the watchdog would then cut the run short. No
-// deadline means no -timeout kill, which is fine.
 func m2CheckDeadline(now, deadline time.Time, hasDeadline bool, need time.Duration, what string) error {
 	if !hasDeadline || deadline.Sub(now) >= need {
 		return nil
@@ -84,47 +68,20 @@ func m2CheckDeadline(now, deadline time.Time, hasDeadline bool, need time.Durati
 		deadline.Sub(now).Round(time.Minute), what, need, m2SuggestTimeout(need))
 }
 
-// m2SuggestTimeout is the -timeout, in minutes, to give a test that needs
-// need: the next 10 minutes past need plus a minute.
 func m2SuggestTimeout(need time.Duration) int {
 	return int((need+time.Minute+10*time.Minute-1)/(10*time.Minute)) * 10
 }
 
-// m2Gone is the state of a resource whose read answers 404.
 const m2Gone = "404"
 
-// m2UnknownVMID is a UUID that names no VM, for the shape of a 404.
 const m2UnknownVMID = "00000000-0000-4000-8000-000000000000"
 
-// m2Label63 is a label of 63 characters, the longest the plugin accepts.
 var m2Label63 = "m2-" + strings.Repeat("x", 60)
 
-// TestM2_Session1 runs the plan's session 1 on the real API, sharing VMs
-// between its tests, in this order:
-//   - T02 lifecycle: the plugin creates A1 and A2, with a public IP each,
-//     through its own Init, Increase, Update, ConnectInfo and Heartbeat;
-//   - T05 leaked IP: A2 is deleted keeping its public IP, and the plugin's
-//     tracker is told about it as Decrease would; runs right after T02 so A2
-//     does not wait through the snapshot;
-//   - T03 snapshot labels: A1 is snapshotted and restored as R; does R
-//     inherit the labels?
-//   - T04 group isolation: decoys created here (R, D2) are neither reported,
-//     deleted, nor accepted by Heartbeat and ConnectInfo;
-//   - T02 delete: the plugin deletes A1;
-//   - teardown: the snapshot and the security group.
-//
-// Every VM is created by this test, carries the m2t- prefix and is in the
-// ledger or carries the session's group label; no other VM of the tenant is
-// read by ID, used or touched. Nothing suspends or stops a VM. The findings
-// go to the sanitized summary.
 func TestM2_Session1(t *testing.T) {
 	m2RunSession1(t, m2Setup(t))
 }
 
-// m2RunSession1 is TestM2_Session1 after its guards, so that tests can drive
-// it against a fake tenant. Before anything is armed or created, it checks
-// the deadline and claims the session: the session cleanup deletes without
-// asking, so it must never be armed on a session another run uses.
 func m2RunSession1(t *testing.T, env *m2Env) {
 	deadline, hasDeadline := t.Deadline()
 	if err := m2CheckDeadline(time.Now(), deadline, hasDeadline, m2Session1Need, "session 1"); err != nil {
@@ -143,8 +100,7 @@ func m2RunSession1(t *testing.T, env *m2Env) {
 		label: m2SessionGroupLabel(env.cfg.Session),
 		roles: map[string]string{},
 	}
-	// Registered before the cleanup, so it runs after it and counts its
-	// deletions too.
+
 	t.Cleanup(s.reportUsage)
 	m2ArmCleanup(t, env)
 
@@ -152,8 +108,6 @@ func m2RunSession1(t *testing.T, env *m2Env) {
 		return
 	}
 	if !t.Run("T02_Lifecycle", s.t02Lifecycle) {
-		// The later tests create nothing more: they skip, and the deletes and
-		// the cleanup still run.
 		s.abort("T02 failed")
 	}
 	t.Run("T05_LeakedIP", s.t05LeakedIP)
@@ -163,12 +117,10 @@ func m2RunSession1(t *testing.T, env *m2Env) {
 	t.Run("Teardown", s.teardown)
 }
 
-// m2S1 is the state shared by the session 1 tests.
 type m2S1 struct {
 	env *m2Env
 	g   *InstanceGroup
-	// plog receives the plugin logs, which the tests search for messages.
-	// They also go to the raw log; they are never printed.
+
 	plog   *m2LogBuffer
 	group  string
 	label  string
@@ -177,20 +129,17 @@ type m2S1 struct {
 
 	a1, a2 *m2S1VM
 	r      *m2S1VM
-	// rIsMember is set when R carries the group label: its name matches the
-	// group pattern by construction, so it is then a member.
+
 	rIsMember bool
 	snapID    string
 	snapName  string
 
 	mu    sync.Mutex
 	roles map[string]string
-	// aborted, once set, makes every later test that would create or leak
-	// something skip.
+
 	aborted string
 }
 
-// abort makes the later creating tests skip, with why.
 func (s *m2S1) abort(why string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -199,8 +148,6 @@ func (s *m2S1) abort(why string) {
 	}
 }
 
-// mayCreate skips the calling test when the session was aborted or the
-// watchdog fired.
 func (s *m2S1) mayCreate(t *testing.T) {
 	t.Helper()
 	s.mu.Lock()
@@ -214,7 +161,6 @@ func (s *m2S1) mayCreate(t *testing.T) {
 	}
 }
 
-// m2S1VM is a VM of the session as the API last described it.
 type m2S1VM struct {
 	Role        string
 	ID          string
@@ -225,10 +171,9 @@ type m2S1VM struct {
 	PublicIPv4  string
 	PortID      string
 	PublicIPID  string
-	// IPInLedger is set once the public IP is in the ledger: only then may
-	// it be leaked on purpose, since the cleanup finds it there.
+
 	IPInLedger bool
-	// SecurityGroups are the entries of the interfaces' security_groups.
+
 	SecurityGroups []string
 	State          string
 	Gone           bool
@@ -240,7 +185,6 @@ func (s *m2S1) setRole(id, role string) {
 	s.roles[id] = role
 }
 
-// m2LogBuffer keeps the plugin logs in memory for the assertions.
 type m2LogBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
@@ -252,28 +196,24 @@ func (l *m2LogBuffer) Write(p []byte) (int, error) {
 	return l.b.Write(p)
 }
 
-// Len is a mark to pass to Since.
 func (l *m2LogBuffer) Len() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.b.Len()
 }
 
-// Since returns what was logged after the mark.
 func (l *m2LogBuffer) Since(mark int) string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.b.String()[mark:]
 }
 
-// m2RandomHex returns 2n random lowercase hex characters.
 func m2RandomHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
-// read refreshes v from the API and returns its state/status, or m2Gone.
 func (s *m2S1) read(ctx context.Context, v *m2S1VM) (string, error) {
 	inst, err := s.env.client.GetInstance(ctx, v.ID)
 	if m2IsNotFound(err) {
@@ -299,20 +239,15 @@ func (s *m2S1) read(ctx context.Context, v *m2S1VM) (string, error) {
 	return v.State, nil
 }
 
-// m2OnlySessionSG reports whether every security group entry of a VM is the
-// session's, given as ID or name, and how many entries there are. None at
-// all cannot be verified, so it is not only the session's.
 func m2OnlySessionSG(entries []string, id, name string) bool {
 	return len(entries) > 0 && !slices.ContainsFunc(entries, func(e string) bool { return e != id && e != name })
 }
 
-// m2Transition is a state first seen at an offset from the start of a wait.
 type m2Transition struct {
 	State string
 	At    time.Duration
 }
 
-// m2Transitions renders the states of a wait: [a/b@0s c/d@41s].
 func m2Transitions(ts []m2Transition) string {
 	parts := make([]string, len(ts))
 	for i, tr := range ts {
@@ -321,9 +256,6 @@ func m2Transitions(ts []m2Transition) string {
 	return "[" + strings.Join(parts, " ") + "]"
 }
 
-// m2Watch reads a state every interval until done accepts it, the timeout
-// passes or ctx ends, and returns each new state with when it was first
-// seen, and whether done accepted one. A failed read is retried.
 func m2Watch(ctx context.Context, interval, timeout time.Duration, read func(context.Context) (string, error), done func(string) bool) ([]m2Transition, bool) {
 	start := time.Now()
 	var ts []m2Transition
@@ -352,13 +284,10 @@ func m2Running(st string) bool { return st == "running/completed" }
 
 func m2Errored(st string) bool { return strings.Contains(st, "error") }
 
-// m2CreateDone ends the wait for a new VM: running, failed or gone.
 func m2CreateDone(st string) bool { return m2Running(st) || m2Errored(st) || st == m2Gone }
 
 func m2IsGone(st string) bool { return st == m2Gone }
 
-// watchVMs waits for each VM concurrently and returns their transitions and
-// whether each reached done.
 func (s *m2S1) watchVMs(ctx context.Context, vms []*m2S1VM, timeout time.Duration, done func(string) bool) (map[string][]m2Transition, map[string]bool) {
 	var mu sync.Mutex
 	trans, ok := map[string][]m2Transition{}, map[string]bool{}
@@ -375,13 +304,10 @@ func (s *m2S1) watchVMs(ctx context.Context, vms []*m2S1VM, timeout time.Duratio
 	return trans, ok
 }
 
-// pluginLogger writes the plugin logs at Trace to the raw log and to plog.
 func (s *m2S1) pluginLogger() hclog.Logger {
 	return m2PluginLogger(s.env, s.plog)
 }
 
-// m2PluginLogger is a plugin logger at Trace that writes to the raw log and
-// to plog, which the tests search for messages.
 func m2PluginLogger(env *m2Env, plog *m2LogBuffer) hclog.Logger {
 	return hclog.New(&hclog.LoggerOptions{
 		Name:   "plugin",
@@ -390,7 +316,6 @@ func m2PluginLogger(env *m2Env, plog *m2LogBuffer) hclog.Logger {
 	})
 }
 
-// update runs the plugin's Update and returns what it reported.
 func (s *m2S1) update(t *testing.T) map[string]provider.State {
 	t.Helper()
 	got := map[string]provider.State{}
@@ -400,7 +325,6 @@ func (s *m2S1) update(t *testing.T) map[string]provider.State {
 	return got
 }
 
-// m2StateCounts renders reported states as counts: creating x2.
 func m2StateCounts(states map[string]provider.State) string {
 	counts := map[string]int{}
 	for _, st := range states {
@@ -416,17 +340,10 @@ func m2StateCounts(states map[string]provider.State) string {
 	return strings.Join(parts, ", ")
 }
 
-// m2InventoryRE finds the count of the plugin's inventory log line. The
-// plugin's logger carries implied args (group, region) that hclog writes
-// before the call's own, so count is not the first field.
 var m2InventoryRE = regexp.MustCompile(`instance group inventory:[^\n]*?\scount=(\d+)`)
 
-// m2CreatedRE finds the VMs the plugin logs as created, at debug level:
-// their ID and name.
 var m2CreatedRE = regexp.MustCompile(`instance created:[^\n]*?\sinstance=(\S+)[^\n]*?\sname=(\S+)`)
 
-// m2PluginCreated returns the ID and name of each VM the plugin logged as
-// created in logs.
 func m2PluginCreated(logs string) [][2]string {
 	matches := m2CreatedRE.FindAllStringSubmatch(logs, -1)
 	out := make([][2]string, 0, len(matches))
@@ -436,8 +353,6 @@ func m2PluginCreated(logs string) [][2]string {
 	return out
 }
 
-// m2InventoryCount returns the count of the last inventory line in logs, or
-// -1 when there is none.
 func m2InventoryCount(logs string) int {
 	m := m2InventoryRE.FindAllStringSubmatch(logs, -1)
 	if len(m) == 0 {
@@ -450,8 +365,6 @@ func m2InventoryCount(logs string) int {
 	return n
 }
 
-// m2LeakedIPOutcome reads what the plugin's check of a deleted VM's public
-// IP did, from its logs.
 func m2LeakedIPOutcome(logs string) string {
 	for _, o := range []struct{ needle, outcome string }{
 		{"could not delete leaked public IP", "delete failed, will retry"},
@@ -469,8 +382,6 @@ func m2LeakedIPOutcome(logs string) string {
 	return "no check logged"
 }
 
-// m2RawPublicIP is a public IP as the API wrote it, before the SDK
-// reinterprets its timestamp and its port_id.
 type m2RawPublicIP struct {
 	ID          string          `json:"id"`
 	PortID      json.RawMessage `json:"port_id"`
@@ -480,7 +391,6 @@ type m2RawPublicIP struct {
 	ExternalID  *string         `json:"external_id"`
 }
 
-// m2ParseRawPublicIPs parses the body of GET /v0/public_ips by ID.
 func m2ParseRawPublicIPs(body []byte) (map[string]m2RawPublicIP, error) {
 	var resp struct {
 		PublicIPs []m2RawPublicIP `json:"public_ips"`
@@ -495,8 +405,6 @@ func m2ParseRawPublicIPs(body []byte) (map[string]m2RawPublicIP, error) {
 	return out, nil
 }
 
-// m2JSONForm names how a JSON value was written: absent, null, empty string
-// or set.
 func m2JSONForm(raw json.RawMessage) string {
 	switch s := strings.TrimSpace(string(raw)); s {
 	case "":
@@ -510,12 +418,8 @@ func m2JSONForm(raw json.RawMessage) string {
 	}
 }
 
-// m2TimestampZoneRE matches the zone at the end of a timestamp.
 var m2TimestampZoneRE = regexp.MustCompile(`(Z|[+-]\d{2}:?\d{2})$`)
 
-// m2TimestampZone names the zone written in a timestamp: Z, an offset such
-// as -03:00, none, or empty for an empty value. Only the part after the T is
-// searched, so the date's hyphens are never taken for an offset.
 func m2TimestampZone(s string) string {
 	if s == "" {
 		return "empty"
@@ -530,8 +434,6 @@ func m2TimestampZone(s string) string {
 	return "none"
 }
 
-// m2ParseTimestamp parses an API timestamp; one without a zone is read as
-// UTC, as the SDK does.
 func m2ParseTimestamp(s string) (time.Time, error) {
 	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05.999999999"} {
 		if t, err := time.Parse(layout, s); err == nil {
@@ -541,13 +443,8 @@ func m2ParseTimestamp(s string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("unparsable timestamp of %d characters", len(s))
 }
 
-// m2ClockWindow is how far two clocks may differ and still be read as the
-// same zone.
 const m2ClockWindow = 10 * time.Minute
 
-// m2ClassifyClock reads the difference between a timestamp read as UTC and
-// a reference instant: about zero means UTC, about -3h means Brasilia time
-// written without a zone.
 func m2ClassifyClock(d time.Duration) string {
 	switch {
 	case d.Abs() <= m2ClockWindow:
@@ -559,7 +456,6 @@ func m2ClassifyClock(d time.Duration) string {
 	}
 }
 
-// m2Signed renders a duration with its sign: +41s, -2h59m58s.
 func m2Signed(d time.Duration) string {
 	d = d.Round(time.Second)
 	if d >= 0 {
@@ -568,9 +464,6 @@ func m2Signed(d time.Duration) string {
 	return d.String()
 }
 
-// m2WriteUserData writes the cloud-init file of the group: a comment with a
-// random canary, which the later log audit looks for. It lives next to the
-// raw logs, outside the repository, and is never printed.
 func m2WriteUserData(cfg m2Config) (string, error) {
 	path := filepath.Join(cfg.LogDir(), "user-data.yaml")
 	content := "#cloud-config\n# m2 canary " + m2RandomHex(16) + "\n"
@@ -580,8 +473,6 @@ func m2WriteUserData(cfg m2Config) (string, error) {
 	return path, nil
 }
 
-// setup creates the session security group and initializes the plugin
-// group with the config the official harness will get.
 func (s *m2S1) setup(t *testing.T) {
 	ctx, env := t.Context(), s.env
 
@@ -621,8 +512,6 @@ func (s *m2S1) setup(t *testing.T) {
 	env.sum.Addf("plugin Init: ok in %s, max size %d", time.Since(start).Round(time.Millisecond), info.MaxSize)
 }
 
-// t02Lifecycle creates A1 and A2 through the plugin and checks what it
-// reports, against what the API says.
 func (s *m2S1) t02Lifecycle(t *testing.T) {
 	ctx, env, c := t.Context(), s.env, s.env.client
 
@@ -630,14 +519,11 @@ func (s *m2S1) t02Lifecycle(t *testing.T) {
 		m2Fatalf(t, "the group of this session already has %d VMs: use a new M2_SESSION", len(before))
 	}
 
-	// The server clock just before the creations, from a read's Date header.
 	if err := c.CheckCredentials(ctx); err != nil {
 		m2Fatalf(t, "reading the server clock: %v", err)
 	}
 	serverBefore := env.stats.ServerDate()
 
-	// The ledger knows, before the call, that the plugin was asked for VMs:
-	// the session cleanup then also waits for VMs the listing shows late.
 	if err := env.ledger.PluginCreate(s.group, 2); err != nil {
 		m2Fatalf(t, "recording the plugin create, nothing created: %v", err)
 	}
@@ -656,7 +542,6 @@ func (s *m2S1) t02Lifecycle(t *testing.T) {
 		m2Fatalf(t, "Increase(2) = %d, %s", n, m2ErrString(err))
 	}
 
-	// The plugin returns no IDs: they come from Update, once listed.
 	var states map[string]provider.State
 	start = time.Now()
 	for {
@@ -683,7 +568,7 @@ func (s *m2S1) t02Lifecycle(t *testing.T) {
 		if _, err := s.read(ctx, v); err != nil || v.Gone {
 			m2Fatalf(t, "reading %s: %s", v.Role, m2ErrString(err))
 		}
-		// The API's own created_at; the earliest one recorded counts.
+
 		if err := env.ledger.CreatedAt(m2TypeVM, v.Name, v.ID, 0, v.CreatedAt); err != nil {
 			m2Errorf(t, "recording %s: %v", v.Role, err)
 		}
@@ -697,9 +582,6 @@ func (s *m2S1) t02Lifecycle(t *testing.T) {
 		}
 	}
 
-	// Only the session group, which has no ingress rule, may guard a VM with
-	// a public IP. Anything else (a default group, say) may let traffic in:
-	// the VMs go at once.
 	exposed := false
 	for _, v := range vms {
 		only := m2OnlySessionSG(v.SecurityGroups, s.sgID, s.sgName)
@@ -759,8 +641,6 @@ func (s *m2S1) t02Lifecycle(t *testing.T) {
 	}
 }
 
-// t02PublicIPs finds the public IP of each VM by its primary port, records
-// it in the ledger, and reads the zone of its created_at.
 func (s *m2S1) t02PublicIPs(t *testing.T, serverBefore time.Time) {
 	ctx, env := t.Context(), s.env
 	bodyCtx, body := m2WithBody(ctx)
@@ -785,8 +665,7 @@ func (s *m2S1) t02PublicIPs(t *testing.T, serverBefore time.Time) {
 		}
 		v.PublicIPID = m2Deref(ips[i].ID)
 		addr := m2Deref(ips[i].PublicIP)
-		// The IP came to exist with its VM: the VM's created_at dates it, which
-		// avoids the IP's own timestamp and its zone.
+
 		if err := env.ledger.AddressAt(v.Name, v.PublicIPID, addr, v.CreatedAt); err != nil {
 			m2Errorf(t, "recording the public IP of %s, so it will not be leaked on purpose: %v", v.Role, err)
 		} else {
@@ -815,7 +694,6 @@ func (s *m2S1) t02PublicIPs(t *testing.T, serverBefore time.Time) {
 			v.Role, r.Status, m2Deref(r.Description) != "", m2Deref(r.ExternalID) != "")
 	}
 
-	// The VM's own created_at, for comparison.
 	bodyCtx, body = m2WithBody(ctx)
 	if _, err := env.client.GetInstance(bodyCtx, s.a1.ID); err == nil {
 		var vm struct {
@@ -827,8 +705,6 @@ func (s *m2S1) t02PublicIPs(t *testing.T, serverBefore time.Time) {
 	}
 }
 
-// t05LeakedIP deletes A2 keeping its public IP, then lets the plugin's
-// tracker check that IP as it would after its own Decrease.
 func (s *m2S1) t05LeakedIP(t *testing.T) {
 	s.mayCreate(t)
 	a2 := s.a2
@@ -836,7 +712,7 @@ func (s *m2S1) t05LeakedIP(t *testing.T) {
 	case a2 == nil || a2.Gone || a2.PublicIPID == "":
 		t.Skip("A2 or its public IP is missing")
 	case !a2.IPInLedger:
-		// The cleanup finds a detached IP only through the ledger.
+
 		t.Skip("the public IP of A2 is not in the ledger: not leaking it")
 	}
 	ctx, env, c := t.Context(), s.env, s.env.client
@@ -853,7 +729,6 @@ func (s *m2S1) t05LeakedIP(t *testing.T) {
 		m2Errorf(t, "recording the deletion of A2: %v", err)
 	}
 
-	// The IP left behind: until its port_id clears, or it disappears.
 	var (
 		ip     m2RawPublicIP
 		listed bool
@@ -881,7 +756,6 @@ func (s *m2S1) t05LeakedIP(t *testing.T) {
 			m2Signed(d), publicIPWindow, m2ClassifyClock(d))
 	}
 
-	// What Decrease would have recorded, then the Update that checks it.
 	mark := s.plog.Len()
 	s.g.tracker.recordIP(&mgcclient.Instance{ID: a2.ID, PublicIPv4: a2.PublicIPv4, CreatedAt: a2.CreatedAt})
 	s.update(t)
@@ -896,7 +770,6 @@ func (s *m2S1) t05LeakedIP(t *testing.T) {
 	}
 }
 
-// publicIPState reads whether a public IP is still listed.
 func (s *m2S1) publicIPState(id string) func(context.Context) (string, error) {
 	return func(ctx context.Context) (string, error) {
 		ips, err := s.env.client.ListPublicIPs(ctx)
@@ -910,8 +783,6 @@ func (s *m2S1) publicIPState(id string) func(context.Context) (string, error) {
 	}
 }
 
-// t03SnapshotLabels snapshots A1, restores it as R and compares R's labels
-// with A1's.
 func (s *m2S1) t03SnapshotLabels(t *testing.T) {
 	s.mayCreate(t)
 	a1 := s.a1
@@ -922,7 +793,7 @@ func (s *m2S1) t03SnapshotLabels(t *testing.T) {
 
 	var err error
 	s.snapName = m2Prefix + "snap-" + env.cfg.Session
-	// An ID the API gave is kept even on error, so the teardown deletes it.
+
 	s.snapID, err = m2CreateSnapshot(ctx, env, s.snapName, a1.ID)
 	if err != nil {
 		m2Fatalf(t, "creating the snapshot of A1: %v", err)
@@ -964,10 +835,6 @@ func (s *m2S1) t03SnapshotLabels(t *testing.T) {
 		inherited, len(s.r.Labels), s.r.Labels, s.rIsMember)
 }
 
-// t04GroupIsolation checks that decoys created here are invisible to the
-// plugin: a VM named like a member but without the group label (R, or D1
-// when R turned out to be a member), and D2, which carries the group label
-// under a name outside the group pattern, with label formats to probe.
 func (s *m2S1) t04GroupIsolation(t *testing.T) {
 	s.mayCreate(t)
 	ctx, env := t.Context(), s.env
@@ -1059,7 +926,6 @@ func (s *m2S1) t04GroupIsolation(t *testing.T) {
 		}
 	}
 
-	// The plugin never deletes them, by design: the helper does, with R.
 	targets := decoys
 	if s.r != nil && !s.r.Gone && !slices.Contains(targets, s.r) {
 		targets = append(targets, s.r)
@@ -1067,7 +933,6 @@ func (s *m2S1) t04GroupIsolation(t *testing.T) {
 	s.deleteVMs(t, "T04 decoys and R", targets)
 }
 
-// createDecoy creates a VM with no public IP and waits for nothing.
 func (s *m2S1) createDecoy(t *testing.T, role, name string, labels []string) *m2S1VM {
 	t.Helper()
 	id, err := m2CreateVM(t.Context(), s.env, m2VMSpec{Name: name, Labels: labels, SecurityGroupID: s.sgID})
@@ -1077,14 +942,11 @@ func (s *m2S1) createDecoy(t *testing.T, role, name string, labels []string) *m2
 	if id == "" {
 		return nil
 	}
-	// Kept even when its ledger line failed: it is deleted with the others.
+
 	s.setRole(id, role)
 	return &m2S1VM{Role: role, ID: id, Name: name}
 }
 
-// createD2 creates D2 with the group label, the m2-test label and label
-// formats whose acceptance is unknown. A synchronous refusal costs nothing:
-// then each format is dropped in turn to find the one refused.
 func (s *m2S1) createD2(t *testing.T) (*m2S1VM, []string) {
 	env := s.env
 	exotic := []string{"k=v", "a:b", "x/y", "M2-Case", m2Label63}
@@ -1101,7 +963,7 @@ func (s *m2S1) createD2(t *testing.T) (*m2S1VM, []string) {
 		s.setRole(id, "D2")
 		return &m2S1VM{Role: "D2", ID: id, Name: name}, nil
 	}
-	// refusedSync is a refusal that created nothing and may be retried.
+
 	refusedSync := func(err error) bool {
 		st := m2Status(err)
 		return st >= http.StatusBadRequest && st < http.StatusInternalServerError && st != http.StatusTooManyRequests
@@ -1139,8 +1001,6 @@ func (s *m2S1) createD2(t *testing.T) (*m2S1VM, []string) {
 	return d2, base
 }
 
-// deleteVMs deletes VMs through the helper, releasing their public IP, and
-// waits for each to answer 404.
 func (s *m2S1) deleteVMs(t *testing.T, what string, vms []*m2S1VM) {
 	t.Helper()
 	ctx, env := t.Context(), s.env
@@ -1165,8 +1025,6 @@ func (s *m2S1) deleteVMs(t *testing.T, what string, vms []*m2S1VM) {
 	env.sum.Addf("%s deleted: %d of %d confirmed gone (404) within %s", what, gone, len(vms), time.Since(start).Round(time.Second))
 }
 
-// t02Delete lets the plugin delete A1 and follows the deletion in the VM
-// detail, in the listing and in the public IPs.
 func (s *m2S1) t02Delete(t *testing.T) {
 	a1 := s.a1
 	if a1 == nil || a1.Gone {
@@ -1180,7 +1038,6 @@ func (s *m2S1) t02Delete(t *testing.T) {
 		m2Errorf(t, "Decrease(A1) = %d accepted, %s", len(accepted), m2ErrString(err))
 	}
 
-	// The detail every poll; the listing every fifth.
 	var listed []m2Transition
 	polls := 0
 	start := time.Now()
@@ -1237,8 +1094,6 @@ func (s *m2S1) t02Delete(t *testing.T) {
 	}
 }
 
-// m2TimeIn returns how long the transitions stayed in states starting with
-// prefix, until the next transition.
 func m2TimeIn(ts []m2Transition, prefix string) string {
 	for i, tr := range ts {
 		if !strings.HasPrefix(tr.State, prefix) {
@@ -1252,8 +1107,6 @@ func m2TimeIn(ts []m2Transition, prefix string) string {
 	return "0s (never seen)"
 }
 
-// teardown deletes the snapshot, once no VM restored from it is left, and
-// the session security group. Whatever remains goes to the armed cleanup.
 func (s *m2S1) teardown(t *testing.T) {
 	ctx, env, c := t.Context(), s.env, s.env.client
 
@@ -1285,7 +1138,7 @@ func (s *m2S1) teardown(t *testing.T) {
 	if s.sgID == "" {
 		return
 	}
-	// The ports of the deleted VMs may hold the group for a while.
+
 	start := time.Now()
 	var lastErr error
 	_, deleted := m2Watch(ctx, 15*time.Second, m2SGDeleteWait, func(ctx context.Context) (string, error) {
@@ -1305,8 +1158,6 @@ func (s *m2S1) teardown(t *testing.T) {
 	}
 }
 
-// reportUsage adds the lifetimes of the session's resources and the
-// estimated cost of its VMs, from its ledger, to the summary.
 func (s *m2S1) reportUsage() {
 	idx, err := m2SessionLedger(s.env)
 	if err != nil {
@@ -1330,8 +1181,6 @@ func (s *m2S1) reportUsage() {
 	}
 }
 
-// m2ErrString renders an error for the summary, nil included. API errors of
-// the plugin keep only their status and slug.
 func m2ErrString(err error) string {
 	if err == nil {
 		return "nil"

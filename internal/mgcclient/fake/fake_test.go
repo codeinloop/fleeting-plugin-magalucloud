@@ -69,7 +69,6 @@ func TestSeedAndRead(t *testing.T) {
 		t.Fatalf("instance %+v", got)
 	}
 
-	// Returned values are copies.
 	list[0].Labels[0] = "mutated"
 	inst, err := f.GetInstance(ctx, a)
 	if err != nil || inst.Labels[0] != "fleeting-group-ci" {
@@ -183,7 +182,6 @@ func TestFailureInjection(t *testing.T) {
 		t.Fatalf("FailNext not consumed: %v", err)
 	}
 
-	// Partial failure: one VM fails, the other is deleted (REL-004).
 	boom := errors.New("boom")
 	f.FailFor(MethodDeleteInstance, a, boom)
 	if err := f.DeleteInstance(ctx, a, true); !errors.Is(err, boom) {

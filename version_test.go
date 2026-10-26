@@ -6,7 +6,6 @@ import (
 	"gitlab.com/gitlab-org/fleeting/fleeting/plugin"
 )
 
-// Without -ldflags -X (as under `go test`) the documented defaults apply.
 func TestVersionDefaults(t *testing.T) {
 	want := plugin.VersionInfo{
 		Name:      "fleeting-plugin-magalucloud",
@@ -20,7 +19,6 @@ func TestVersionDefaults(t *testing.T) {
 	}
 }
 
-// Each linker-injectable variable must feed the matching VersionInfo field.
 func TestVersionInfoWiring(t *testing.T) {
 	oldName, oldVersion, oldRevision, oldReference, oldBuilt := NAME, VERSION, REVISION, REFERENCE, BUILT
 	t.Cleanup(func() {

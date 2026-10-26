@@ -21,82 +21,39 @@ import (
 	"gitlab.com/gitlab-org/fleeting/fleeting/provider"
 )
 
-// T10: the tenant's VM limit, and the plugin's pause after a creation
-// failure.
-//
-// The plugin is asked for VMs in batches until a create fails. On the real
-// tenant an exhausted quota is a generic creation error: the create is
-// accepted, and seconds later the VM is in status creating_error with slug
-// create_instance.error. So the first creation failure of any kind, refused
-// at once or found later by Update, marks the limit. Once every VM of the
-// test is running or gone, the test records L, the tenant's VMs alive and
-// not in error (the ones that existed before the test included), and
-// confirms it three ways:
-//   - pause: while the plugin's creation pause runs, Increase(1) returns 0
-//     with an error about the pause, and no create reaches the wire;
-//   - stable: once the pause is over, one more create fails again, with the
-//     tenant at the same L;
-//   - freed: with one VM of the test deleted and the pause over, one more
-//     create reaches running.
-//
-// A sample only counts the failure of its own VM. If another VM of the
-// test fails while a sample runs, the sample proves nothing.
-//
-// No endpoint reads compute quotas: neither mgc-sdk-go v1.21.1 nor the
-// Magalu CLI's OpenAPI documents (MagaluCloud/magalu e072245) have one. So L
-// is measured, not read.
-
-// T10 caps and timings. Every wait has a bound.
 const (
-	// m2T10Batch VMs are asked of the plugin per Increase while growing.
 	m2T10Batch = 5
-	// m2T10MaxVMs caps the creates the test asks for, all included.
+
 	m2T10MaxVMs = 40
-	// m2T10Samples of them are kept for the confirmation: the pause check,
-	// the second sample and the create after freeing one VM.
+
 	m2T10Samples = 3
-	// m2T10SetupWait bounds the claim, the baseline reads and Init.
+
 	m2T10SetupWait = 3 * time.Minute
-	// m2T10ReadyWait bounds the wait for a batch to settle: each VM running,
-	// or in a creation error.
+
 	m2T10ReadyWait = 5 * time.Minute
-	// m2T10SampleWait bounds the wait for a single create to fail or run.
+
 	m2T10SampleWait = 3 * time.Minute
-	// m2T10PauseWait bounds the wait for the plugin's 1-minute creation
-	// pause to end.
+
 	m2T10PauseWait = 2 * time.Minute
-	// m2T10MinBatch is the least growth time left to start another batch.
+
 	m2T10MinBatch = 2 * time.Minute
-	// m2T10CreateBound bounds one create inside Increase: the plugin's HTTP
-	// timeout (60 s, one attempt) plus a margin.
+
 	m2T10CreateBound = m2HTTPTimeout + 10*time.Second
-	// m2T10DecreaseWait bounds the teardown's Decrease, and m2T10GoneWait a
-	// wait for VMs to answer 404.
+
 	m2T10DecreaseWait = 3 * time.Minute
 	m2T10GoneWait     = 5 * time.Minute
-	// m2T10GrowWindow is how long after the first create growth may go on.
+
 	m2T10GrowWindow = 12 * time.Minute
-	// m2T10Margin is kept before the -timeout deadline for the session
-	// cleanup.
+
 	m2T10Margin = 15 * time.Minute
 )
 
-// m2T10ConfirmWait bounds the confirmation after the first failure: the
-// wait for every VM of the test to settle, the pause, the second sample,
-// freeing one VM, the pause again and the last create.
 const m2T10ConfirmWait = m2T10ReadyWait + 2*m2T10PauseWait + 2*m2T10SampleWait + m2T10GoneWait
 
-// m2T10Lifetime bounds how long any VM of the test lives: growth, the
-// confirmation, then the teardown's Decrease and the wait for 404.
 const m2T10Lifetime = m2T10GrowWindow + m2T10ConfirmWait + m2T10DecreaseWait + m2T10GoneWait
 
-// m2T10WorstCase is the setup plus the lifetime bound.
 const m2T10WorstCase = m2T10SetupWait + m2T10Lifetime
 
-// The fake tenant changes these: m2T10Need is the least time to the
-// -timeout deadline that T10 starts with; the others pace and bound its
-// waits. m2T10Sleep waits out the plugin's creation pause; against the fake
-// it moves the plugin's clock instead of sleeping.
 var (
 	m2T10Need      = m2T10WorstCase + m2T10Margin
 	m2T10GrowFor   = m2T10GrowWindow
@@ -107,31 +64,17 @@ var (
 	m2T10Sleep     = func(_ *m2T10, d time.Duration) { time.Sleep(d) }
 )
 
-// m2GenericCreateError is the message of the generic creation error that
-// the real tenant gave at its VM limit.
 const m2GenericCreateError = "An error occurred while creating your instance. Please try again later or contact support for assistance."
 
-// TestM2_T10_Quota runs T10 on the real API. It has its own session,
-// claimed before anything is armed, its own ledger and its own cleanup:
-//
-//	M2_CONFIRM=yes M2_SSH_KEY_NAME=<key> go test -tags integration \
-//	  -run '^TestM2_T10_Quota$' -count=1 -p 1 -timeout 60m -v .
-//
-// with MGC_API_KEY in the environment and M2_SESSION unset. The limit is
-// the tenant's: nothing else may need to create VMs while it runs.
 func TestM2_T10_Quota(t *testing.T) {
 	m2RunT10(t, m2Setup(t))
 }
 
-// m2PostCounter wraps the transport that the plugin's client takes at Init
-// and counts the VM creates that reach it: POST .../compute/v1/instances.
-// It sees the wire, so it does not depend on what the plugin logs.
 type m2PostCounter struct {
 	next    http.RoundTripper
 	creates atomic.Int64
 }
 
-// RoundTrip implements http.RoundTripper.
 func (c *m2PostCounter) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/compute/v1/instances") {
 		c.creates.Add(1)
@@ -139,67 +82,56 @@ func (c *m2PostCounter) RoundTrip(r *http.Request) (*http.Response, error) {
 	return c.next.RoundTrip(r)
 }
 
-// Creates returns the VM creates seen so far.
 func (c *m2PostCounter) Creates() int { return int(c.creates.Load()) }
 
-// m2T10 is the state of one T10 run.
 type m2T10 struct {
 	env   *m2Env
 	g     *InstanceGroup
 	plog  *m2LogBuffer
 	group string
-	// setupBy bounds the claim, the baseline reads and Init.
+
 	setupBy time.Time
-	// skew moves the plugin's clock ahead of the wall clock; only the fake
-	// tenant moves it.
+
 	skew atomic.Int64
-	// posts counts the plugin's creates on the wire.
+
 	posts *m2PostCounter
 
-	// The machine type's size, and the tenant before the test: counts only.
 	vmVCPU, vmRAM int
 	base          m2TenantCount
 
-	// requested counts the creates asked of the plugin; attempts the create
-	// attempts it logged; vms are the VMs it logged as created, by ID, with
-	// their names; errored the ones it found in a creation error.
 	requested int
 	attempts  int
 	batches   int
 	vms       map[string]string
 	errored   map[string]string
-	// firstIncrease starts the lifetime clock.
+
 	firstIncrease time.Time
-	// stop, once set, ends growth: why it ended before a creation failure.
+
 	stop string
 
-	// first is the first creation failure, second the second sample's.
 	first, second *m2T10Failure
-	// The three confirmations and what was seen of each.
+
 	pauseHeld, stable, freedRuns              bool
 	pauseVerdict, stableVerdict, freedVerdict string
-	// notSettled says why the confirmation did not start, if it did not.
+
 	notSettled string
 }
 
-// m2T10Failure is a creation failure.
 type m2T10Failure struct {
 	Async bool
-	// HTTPStatus is the status of a synchronous refusal.
+
 	HTTPStatus int
-	// Status is the VM status of an asynchronous failure.
+
 	Status  string
 	Slug    string
 	Message string
 	Batch   int
-	// VM is the ID of the VM of an asynchronous failure.
+
 	VM string
-	// Tenant is the tenant as a listing saw it: for the first failure once
-	// every VM of the test settled, for a sample's right after it.
+
 	Tenant *m2TenantCount
 }
 
-// form renders the failure for the summary.
 func (f *m2T10Failure) form() string {
 	if f.Async {
 		return fmt.Sprintf("asynchronous: the create was accepted, then the VM showed status %q with error slug %q and %s",
@@ -208,9 +140,6 @@ func (f *m2T10Failure) form() string {
 	return fmt.Sprintf("synchronous: HTTP %d with slug %q and %s", f.HTTPStatus, f.Slug, m2SafeMessage(f.Message))
 }
 
-// m2SafeMessage renders an API error message for the summary. Only a
-// message known to carry no tenant data is quoted; any other stays in the
-// raw log.
 func m2SafeMessage(msg string) string {
 	switch msg {
 	case "":
@@ -221,16 +150,12 @@ func m2SafeMessage(msg string) string {
 	return fmt.Sprintf("a message of %d characters, kept in the raw log", len(msg))
 }
 
-// m2TenantCount is what counts against a limit: the VMs that are not
-// deleted, deleting or in a creation error, and their size.
 type m2TenantCount struct {
 	VMs, VCPU, RAM int
-	// Ours are this test's VMs among them; Unsized lack a machine type size.
+
 	Ours, Unsized int
 }
 
-// m2CountsAgainstQuota reports whether a VM in this state and status holds
-// quota.
 func m2CountsAgainstQuota(st, status string) bool {
 	switch {
 	case st == "deleted", status == "deleted", status == "deleting", status == "deleting_pending":
@@ -241,7 +166,6 @@ func m2CountsAgainstQuota(st, status string) bool {
 	return true
 }
 
-// m2CountTenant counts vms against the limits; ours names this test's.
 func m2CountTenant(vms []compute.Instance, ours map[string]string) m2TenantCount {
 	var c m2TenantCount
 	for i := range vms {
@@ -263,7 +187,6 @@ func m2CountTenant(vms []compute.Instance, ours map[string]string) m2TenantCount
 	return c
 }
 
-// String renders the counts for the summary.
 func (c m2TenantCount) String() string {
 	s := fmt.Sprintf("%d VMs (%d of this test), %d vCPU, %d RAM in the API's unit", c.VMs, c.Ours, c.VCPU, c.RAM)
 	if c.Unsized > 0 {
@@ -272,7 +195,6 @@ func (c m2TenantCount) String() string {
 	return s
 }
 
-// m2QuotaKind names the limit a slug or status points to.
 func m2QuotaKind(s string) string {
 	switch {
 	case strings.Contains(s, "instance") && strings.Contains(s, "quota"):
@@ -293,10 +215,6 @@ func m2QuotaKind(s string) string {
 	return "none named"
 }
 
-// m2RunT10 is TestM2_T10_Quota after its guards, so that tests can drive it
-// against a fake tenant. Before anything is armed or created it checks the
-// deadline, the machine type the caps are priced for, and claims the
-// session.
 func m2RunT10(t *testing.T, env *m2Env) {
 	deadline, hasDeadline := t.Deadline()
 	if err := m2CheckDeadline(time.Now(), deadline, hasDeadline, m2T10Need, "T10"); err != nil {
@@ -316,8 +234,7 @@ func m2RunT10(t *testing.T, env *m2Env) {
 	if err != nil {
 		m2Fatalf(t, "claiming the session, nothing armed or created: %v", err)
 	}
-	// Registered before the cleanup, so it runs after it and counts its
-	// deletions too.
+
 	t.Cleanup(func() { q.reportUsage(t) })
 	m2ArmCleanup(t, env)
 
@@ -330,9 +247,6 @@ func m2RunT10(t *testing.T, env *m2Env) {
 	q.report(t)
 }
 
-// setup reads the machine type's size and the tenant's counts, and
-// initializes the plugin group, with no public IP and no security group,
-// on a transport that counts its creates.
 func (q *m2T10) setup(t *testing.T) {
 	env := q.env
 	ctx, cancel := context.WithDeadline(t.Context(), q.setupBy)
@@ -365,8 +279,7 @@ func (q *m2T10) setup(t *testing.T) {
 	if err := json.Unmarshal(data, q.g); err != nil {
 		m2Fatalf(t, "decoding the plugin config: %v", err)
 	}
-	// The plugin's client takes http.DefaultTransport at Init: wrapped for
-	// the call, it counts every create the plugin sends.
+
 	prev := http.DefaultTransport
 	q.posts = &m2PostCounter{next: prev}
 	http.DefaultTransport = q.posts
@@ -384,8 +297,6 @@ func (q *m2T10) setup(t *testing.T) {
 		time.Since(start).Round(time.Millisecond), info.MaxSize)
 }
 
-// growUntil is when growth must end for every VM to be deleted within
-// m2T10Lifetime of the first create.
 func (q *m2T10) growUntil() time.Time {
 	if q.firstIncrease.IsZero() {
 		return time.Now().Add(m2T10GrowFor)
@@ -393,8 +304,6 @@ func (q *m2T10) growUntil() time.Time {
 	return q.firstIncrease.Add(m2T10GrowFor)
 }
 
-// mayGrow returns why n more creates may not be asked for while growing,
-// or "".
 func (q *m2T10) mayGrow(n int) string {
 	switch {
 	case q.stop != "":
@@ -404,15 +313,12 @@ func (q *m2T10) mayGrow(n int) string {
 	case n <= 0 || q.requested+n > m2T10MaxVMs-m2T10Samples:
 		return fmt.Sprintf("the cap of %d creates, %d of them kept for the confirmation, was reached", m2T10MaxVMs, m2T10Samples)
 	case !q.firstIncrease.IsZero() && time.Until(q.growUntil()) < m2T10MinBatch:
-		// The lifetime clock starts with the first create.
+
 		return fmt.Sprintf("the %s growth window leaves no time for another batch", m2T10GrowWindow)
 	}
 	return ""
 }
 
-// grow asks the plugin for VMs in batches until a create fails, a cap is
-// reached, or something else goes wrong. At the first failure it checks the
-// pause at once, while it runs.
 func (q *m2T10) grow(t *testing.T) {
 	if q.g == nil {
 		t.Skip("the plugin is not initialized")
@@ -449,19 +355,14 @@ func (q *m2T10) grow(t *testing.T) {
 	}
 }
 
-// m2T10Increase is one Increase as T10 saw it.
 type m2T10Increase struct {
 	Accepted int
 	Err      error
 	Events   []m2IncreaseEvent
-	// Sent is the number of creates that reached the wire.
+
 	Sent int
 }
 
-// increase asks the plugin for n VMs, bound in time and by the halt, and
-// records in the ledger every VM it logs as created. While growing, the
-// bound also ends at the growth window. It returns false when nothing could
-// be asked.
 func (q *m2T10) increase(t *testing.T, n int, what string) (m2T10Increase, bool) {
 	env := q.env
 	if err := env.ledger.PluginCreate(q.group, n); err != nil {
@@ -508,8 +409,6 @@ func (q *m2T10) increase(t *testing.T, n int, what string) (m2T10Increase, bool)
 	return res, true
 }
 
-// syncFailure is the creation failure of an Increase whose create was
-// refused, from its API error.
 func (q *m2T10) syncFailure(res m2T10Increase) *m2T10Failure {
 	f := &m2T10Failure{Batch: q.batches}
 	if at, _ := m2FailStop(res.Events); at > 0 {
@@ -521,17 +420,13 @@ func (q *m2T10) syncFailure(res m2T10Increase) *m2T10Failure {
 	return f
 }
 
-// m2IncreaseEvent is one create attempt of an Increase, from the plugin's
-// log: created, or failed with a slug.
 type m2IncreaseEvent struct {
 	Created bool
 	Slug    string
 }
 
-// m2CreateFailedRE finds the slug of a failed create in the plugin's log.
 var m2CreateFailedRE = regexp.MustCompile(`creating instance failed:[^\n]*?\sslug=("(?:[^"\\]|\\.)*"|\S*)`)
 
-// m2IncreaseEvents returns the create attempts that logs show, in order.
 func m2IncreaseEvents(logs string) []m2IncreaseEvent {
 	var out []m2IncreaseEvent
 	for line := range strings.SplitSeq(logs, "\n") {
@@ -549,7 +444,6 @@ func m2IncreaseEvents(logs string) []m2IncreaseEvent {
 	return out
 }
 
-// m2LogValue unquotes an hclog value written quoted.
 func m2LogValue(v string) string {
 	if u, err := strconv.Unquote(v); err == nil {
 		return u
@@ -557,9 +451,6 @@ func m2LogValue(v string) string {
 	return v
 }
 
-// m2FailStop reads the attempts of one Increase: the position, from 1, of
-// the first failed create, 0 without one, and how many attempts came after
-// it, which the creation pause must prevent.
 func m2FailStop(events []m2IncreaseEvent) (at, after int) {
 	for i, e := range events {
 		switch {
@@ -572,14 +463,10 @@ func m2FailStop(events []m2IncreaseEvent) (at, after int) {
 	return at, after
 }
 
-// m2CreationFailedRE finds a VM the plugin's Update found in a creation
-// error: its ID, status, error slug and error message.
 var m2CreationFailedRE = regexp.MustCompile(
 	`instance creation failed, deleting it:[^\n]*?\sinstance=(\S+)[^\n]*?\sstatus=(\S+)[^\n]*?\serror_slug=("(?:[^"\\]|\\.)*"|\S*)` +
 		`(?:[^\n]*?\serror_message=("(?:[^"\\]|\\.)*"|\S*))?`)
 
-// creationFailures returns the creation failures logged since mark that
-// were not seen before, recording them.
 func (q *m2T10) creationFailures(mark int) []*m2T10Failure {
 	var out []*m2T10Failure
 	for _, m := range m2CreationFailedRE.FindAllStringSubmatch(q.plog.Since(mark), -1) {
@@ -593,10 +480,6 @@ func (q *m2T10) creationFailures(mark int) []*m2T10Failure {
 	return out
 }
 
-// settle runs the plugin's Update until every VM of the test is running or
-// was found in a creation error, within m2T10ReadyFor and the growth
-// window. The first creation failure found here is the limit: the pause is
-// checked at once, and the tenant is counted once the batch has settled.
 func (q *m2T10) settle(t *testing.T) {
 	env := q.env
 	deadline := time.Now().Add(m2T10ReadyFor)
@@ -633,8 +516,6 @@ func (q *m2T10) settle(t *testing.T) {
 	q.countTenant(t)
 }
 
-// unsettled returns the VMs of the test that are neither running nor known
-// gone: still being created, or not listed yet. Any of them may still fail.
 func (q *m2T10) unsettled(states map[string]provider.State) []string {
 	var out []string
 	for id := range q.vms {
@@ -645,16 +526,12 @@ func (q *m2T10) unsettled(states map[string]provider.State) []string {
 	return out
 }
 
-// awaitSettled waits, within m2T10ReadyFor, until every VM of the test is
-// running or gone. A VM still being created could fail later, during a
-// sample, so no sample may start before; and L counts only VMs whose fate
-// is known.
 func (q *m2T10) awaitSettled(t *testing.T) bool {
 	deadline := time.Now().Add(m2T10ReadyFor)
 	mark := q.plog.Len()
 	for {
 		states := q.update(t)
-		q.creationFailures(mark) // late failures of earlier creates
+		q.creationFailures(mark)
 		pending := q.unsettled(states)
 		switch {
 		case len(pending) == 0:
@@ -668,8 +545,6 @@ func (q *m2T10) awaitSettled(t *testing.T) bool {
 	}
 }
 
-// countTenant lists the tenant, records the API's created_at of the test's
-// VMs, and returns the counts; nil when the listing failed.
 func (q *m2T10) countTenant(t *testing.T) *m2TenantCount {
 	env := q.env
 	vms, err := env.client.ListInstances(t.Context())
@@ -688,8 +563,6 @@ func (q *m2T10) countTenant(t *testing.T) *m2TenantCount {
 	return &c
 }
 
-// checkPause asks the plugin for one VM while its creation pause runs: it
-// must return 0 with an error about the pause, and send no create.
 func (q *m2T10) checkPause(t *testing.T) {
 	left := q.g.tracker.creationPauseLeft(q.g.clock())
 	if left <= 0 {
@@ -710,8 +583,6 @@ func (q *m2T10) checkPause(t *testing.T) {
 	q.pauseVerdict = "held: " + q.pauseVerdict
 }
 
-// awaitPauseEnd waits, within m2T10PauseWait, until the plugin's creation
-// pause is over.
 func (q *m2T10) awaitPauseEnd(t *testing.T) bool {
 	deadline := time.Now().Add(m2T10PauseWait)
 	for {
@@ -727,11 +598,6 @@ func (q *m2T10) awaitPauseEnd(t *testing.T) bool {
 	}
 }
 
-// sample asks the plugin for one VM and waits, within m2T10SampleFor, until
-// that VM fails or runs. It returns the failure, with the tenant counted
-// right after it, or the VM's outcome. Only the failure of the VM this
-// sample's Increase created counts: if another VM of the test fails
-// meanwhile, the count may have moved, and the sample is inconclusive.
 func (q *m2T10) sample(t *testing.T, what string) (*m2T10Failure, string) {
 	known := maps.Clone(q.vms)
 	res, ok := q.increase(t, 1, what)
@@ -781,9 +647,6 @@ func (q *m2T10) sample(t *testing.T, what string) (*m2T10Failure, string) {
 	}
 }
 
-// confirm checks that the first failure was the limit: one more create
-// after the pause fails at the same count, and one create after freeing a
-// VM of the test runs.
 func (q *m2T10) confirm(t *testing.T) {
 	if q.first == nil {
 		t.Skip("no creation failure to confirm")
@@ -829,9 +692,6 @@ func (q *m2T10) confirm(t *testing.T) {
 	q.freeOneAndCreate(t)
 }
 
-// freeOneAndCreate deletes one running VM of the test through the plugin,
-// waits for its 404 and for the pause to end, then asks for one VM, which
-// must run.
 func (q *m2T10) freeOneAndCreate(t *testing.T) {
 	states := q.update(t)
 	running := slices.Sorted(maps.Keys(states))
@@ -872,7 +732,6 @@ func (q *m2T10) freeOneAndCreate(t *testing.T) {
 	m2Errorf(t, "T10 %s", q.freedVerdict)
 }
 
-// report adds the findings to the summary.
 func (q *m2T10) report(t *testing.T) {
 	sum := q.env.sum
 	sum.Addf("T10 creates: %d asked for, %d attempts logged by the plugin, %d on the wire, %d accepted by the API, %d ended in a creation error and were deleted by the plugin",
@@ -905,7 +764,6 @@ func (q *m2T10) report(t *testing.T) {
 	m2Errorf(t, "T10 the limit is not confirmed: pause held %v, stable %v, create after freeing one ran %v", q.pauseHeld, q.stable, q.freedRuns)
 }
 
-// update runs the plugin's Update and returns what it reported.
 func (q *m2T10) update(t *testing.T) map[string]provider.State {
 	t.Helper()
 	got := map[string]provider.State{}
@@ -915,10 +773,6 @@ func (q *m2T10) update(t *testing.T) map[string]provider.State {
 	return got
 }
 
-// teardown deletes, through the plugin's Decrease, every VM the plugin
-// logged as created and every VM its Update still reports, then waits for
-// each to answer 404, the ones it deleted itself included. The listing is
-// not trusted alone: a VM it shows late is still in the plugin's log.
 func (q *m2T10) teardown(t *testing.T) {
 	if q.g == nil {
 		t.Skip("the plugin is not initialized")
@@ -938,8 +792,6 @@ func (q *m2T10) teardown(t *testing.T) {
 	env.sum.Addf("T10 teardown Decrease(%d): %d accepted in %s, error returned %v",
 		len(ids), len(accepted), time.Since(start).Round(time.Second), err != nil)
 	if err != nil {
-		// A VM the plugin is already deleting may refuse a second delete: the
-		// wait below decides.
 		m2Logf(t, "T10 teardown Decrease: %s", m2ErrString(err))
 	}
 
@@ -957,8 +809,6 @@ func (q *m2T10) teardown(t *testing.T) {
 	}
 }
 
-// awaitGone reads each VM until it answers 404 or state deleted, within
-// m2T10GoneFor, recording each deletion; it returns the IDs still there.
 func (q *m2T10) awaitGone(t *testing.T, vms map[string]string) []string {
 	env := q.env
 	pending := slices.Sorted(maps.Keys(vms))
@@ -982,8 +832,6 @@ func (q *m2T10) awaitGone(t *testing.T, vms map[string]string) []string {
 	return pending
 }
 
-// reportUsage adds the VM time and cost from the ledger, and fails the test
-// when a VM outlived the lifetime bound.
 func (q *m2T10) reportUsage(t *testing.T) {
 	idx, err := m2SessionLedger(q.env)
 	if err != nil {
@@ -1000,9 +848,6 @@ func (q *m2T10) reportUsage(t *testing.T) {
 	}
 }
 
-// m2FakeGenericLimit is the fake tenant with room for that many more VMs
-// before its limit (none when room is 0), reached as on the real tenant:
-// the create is accepted, then the VM shows the generic creation error.
 func m2FakeGenericLimit(room int) *m2Fake {
 	tenant := m2FakeTenant()
 	if room > 0 {
@@ -1013,16 +858,12 @@ func m2FakeGenericLimit(room int) *m2Fake {
 	return tenant
 }
 
-// m2FakeQuotaLimit is the fake tenant with room for that many more VMs
-// before a quota refused at once with HTTP 403 and a quota slug.
 func m2FakeQuotaLimit(room int) *m2Fake {
 	tenant := m2FakeTenant()
 	tenant.quota, tenant.quotaSlug = tenant.quotaHeld()+room, "create_error_quota_instance"
 	return tenant
 }
 
-// m2FakeT10 runs T10 against tenant in a subtest, audits the tenant, and
-// returns whether T10 passed.
 func m2FakeT10(t *testing.T, tenant *m2Fake) (*m2Fake, *m2Env, bool) {
 	t.Helper()
 	f := m2InstallFake(t, tenant)
@@ -1032,13 +873,11 @@ func m2FakeT10(t *testing.T, tenant *m2Fake) (*m2Fake, *m2Env, bool) {
 	return f, env, passed
 }
 
-// m2PluginWrites counts the plugin's VM creates and deletes.
 func m2PluginWrites(f *m2Fake) (creates, deletes int) {
 	writes := m2FakeWrites(f.Requests())
 	return m2CountWrites(writes, "POST /compute/v1/instances (plugin)"), m2CountWrites(writes, "DELETE /compute/v1/instances/{id} (plugin)")
 }
 
-// m2WantLines fails the test for each want missing from the summary.
 func m2WantLines(t *testing.T, env *m2Env, wants ...string) {
 	t.Helper()
 	lines := strings.Join(env.sum.Lines(), "\n")
@@ -1052,10 +891,6 @@ func m2WantLines(t *testing.T, env *m2Env, wants ...string) {
 	}
 }
 
-// The limit comes as on the real tenant: accepted creates that end in the
-// generic creation error. T10 confirms it: the pause holds with no create
-// on the wire, a second sample fails at the same count, and a create runs
-// once a VM is freed.
 func TestM2_FakeT10GenericLimit(t *testing.T) {
 	f, env, passed := m2FakeT10(t, m2FakeGenericLimit(7))
 	if !passed {
@@ -1077,8 +912,6 @@ func TestM2_FakeT10GenericLimit(t *testing.T) {
 	}
 }
 
-// The limit is a synchronous 403 with a quota slug: the failed create
-// pauses the rest of its Increase, and T10 confirms the limit the same way.
 func TestM2_FakeT10QuotaLimit(t *testing.T) {
 	f, env, passed := m2FakeT10(t, m2FakeQuotaLimit(7))
 	if !passed {
@@ -1100,10 +933,6 @@ func TestM2_FakeT10QuotaLimit(t *testing.T) {
 	}
 }
 
-// A halt raised while Increase runs stops it before its next create: the
-// watchdog's halt reaches the plugin through the Increase context. The halt
-// cancels that context from another goroutine, so the fake holds the first
-// create until the cancellation has arrived.
 func TestM2_FakeT10HaltStopsIncrease(t *testing.T) {
 	f := m2InstallFake(t, m2FakeGenericLimit(0))
 	env := m2FakeEnv(t, f, m2FakeSession)
@@ -1135,16 +964,12 @@ func TestM2_FakeT10HaltStopsIncrease(t *testing.T) {
 	m2FakeAudit(t, f, env)
 }
 
-// m2ChildT10NoLimit runs T10 on a tenant without a limit: it must stop at
-// its cap and fail, not exercised.
 func m2ChildT10NoLimit(t *testing.T) m2ChildReport {
 	f := m2InstallFake(t, m2FakeGenericLimit(0))
 	env := m2FakeEnv(t, f, m2FakeSession)
 	return m2ChildReport{Runs: []m2ChildRun{m2ChildSession(t, f, env, "T10", m2RunT10)}}
 }
 
-// m2ChildT10Lifetime runs T10 on a tenant without a limit and a growth
-// window of seconds: it must stop after one batch.
 func m2ChildT10Lifetime(t *testing.T) m2ChildReport {
 	f := m2InstallFake(t, m2FakeGenericLimit(0))
 	prev := m2T10GrowFor
@@ -1154,8 +979,6 @@ func m2ChildT10Lifetime(t *testing.T) m2ChildReport {
 	return m2ChildReport{Runs: []m2ChildRun{m2ChildSession(t, f, env, "T10", m2RunT10)}}
 }
 
-// m2ChildT10Unstable runs T10 on a tenant whose limit grows by one just
-// before the second sample, the 11th create: the sample runs.
 func m2ChildT10Unstable(t *testing.T) m2ChildReport {
 	tenant := m2FakeGenericLimit(7)
 	f := m2InstallFake(t, tenant)
@@ -1171,9 +994,6 @@ func m2ChildT10Unstable(t *testing.T) m2ChildReport {
 	return m2ChildReport{Runs: []m2ChildRun{m2ChildSession(t, f, env, "T10", m2RunT10)}}
 }
 
-// m2ChildT10Moved runs T10 on a tenant where another workload creates a
-// VM, and the limit grows by one, just before the second sample: the
-// sample fails, but with the tenant at another count.
 func m2ChildT10Moved(t *testing.T) m2ChildReport {
 	tenant := m2FakeGenericLimit(7)
 	f := m2InstallFake(t, tenant)
@@ -1191,8 +1011,6 @@ func m2ChildT10Moved(t *testing.T) m2ChildReport {
 	return m2ChildReport{Runs: []m2ChildRun{m2ChildSession(t, f, env, "T10", m2RunT10)}}
 }
 
-// m2ChildT10FreedFails runs T10 on a tenant whose limit drops by one just
-// before the create after freeing a VM, the 12th create: it fails.
 func m2ChildT10FreedFails(t *testing.T) m2ChildReport {
 	tenant := m2FakeGenericLimit(7)
 	f := m2InstallFake(t, tenant)
@@ -1208,16 +1026,10 @@ func m2ChildT10FreedFails(t *testing.T) m2ChildReport {
 	return m2ChildReport{Runs: []m2ChildRun{m2ChildSession(t, f, env, "T10", m2RunT10)}}
 }
 
-// flipToGenericError puts a running VM of the session in the generic
-// creation error, as if it failed late. The fake's lock is held.
 func (f *m2Fake) flipToGenericError(vm *m2FakeVM) {
 	vm.State, vm.Status, vm.ErrorSlug = "error", "creating_error", "create_instance.error"
 }
 
-// m2ChildT10PendingFails runs T10 on a tenant where the first create of
-// the second batch stays in creation, and fails only at the 11th create,
-// the second sample, if one is sent. With the limit raised then, the
-// sample itself would run.
 func m2ChildT10PendingFails(t *testing.T) m2ChildReport {
 	tenant := m2FakeGenericLimit(7)
 	tenant.provisioningCreate = 6
@@ -1225,7 +1037,7 @@ func m2ChildT10PendingFails(t *testing.T) m2ChildReport {
 	tenant.onPluginCreate = func(*http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if f.pluginCreates == 10 { // this is the 11th
+		if f.pluginCreates == 10 {
 			f.flipToGenericError(f.provisioning)
 			f.quota++
 		}
@@ -1234,16 +1046,13 @@ func m2ChildT10PendingFails(t *testing.T) m2ChildReport {
 	return m2ChildReport{Runs: []m2ChildRun{m2ChildSession(t, f, env, "T10", m2RunT10)}}
 }
 
-// m2ChildT10OtherFails runs T10 on a tenant where, at the 11th create, the
-// second sample, a running VM of the test fails and the limit grows by
-// one: the sample's own VM runs while another VM's failure shows up.
 func m2ChildT10OtherFails(t *testing.T) m2ChildReport {
 	tenant := m2FakeGenericLimit(7)
 	f := m2InstallFake(t, tenant)
 	tenant.onPluginCreate = func(*http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if f.pluginCreates != 10 { // this is the 11th
+		if f.pluginCreates != 10 {
 			return
 		}
 		for _, vm := range f.vms {
@@ -1258,8 +1067,6 @@ func m2ChildT10OtherFails(t *testing.T) m2ChildReport {
 	return m2ChildReport{Runs: []m2ChildRun{m2ChildSession(t, f, env, "T10", m2RunT10)}}
 }
 
-// childT10 runs a T10 scenario in a child, expecting it to fail with want
-// in its summary after the given number of plugin creates, and nothing left.
 func childT10(t *testing.T, scenario, want string, creates int) {
 	t.Helper()
 	run := m2RunChild(t, scenario, 5*time.Minute).Run(t, "T10")
@@ -1277,52 +1084,36 @@ func childT10(t *testing.T, scenario, want string, creates int) {
 	}
 }
 
-// Without a limit, T10 stops at its cap less the confirmation's share,
-// deletes every VM, and fails as not exercised.
 func TestM2_FakeT10StopsAtTheCap(t *testing.T) {
 	childT10(t, "t10-no-limit", "T10 growth ended without a creation failure: the cap of 40 creates, 3 of them kept for the confirmation, was reached",
 		m2T10MaxVMs-m2T10Samples)
 }
 
-// T10 stops growing when the growth window leaves no time for another
-// batch, and fails as not exercised.
 func TestM2_FakeT10StopsAtTheGrowthWindow(t *testing.T) {
 	childT10(t, "t10-lifetime", "growth window leaves no time for another batch", m2T10Batch)
 }
 
-// A limit that moves between the first failure and the second sample is
-// not confirmed: the sample runs, and T10 fails without freeing a VM.
 func TestM2_FakeT10UnstableLimit(t *testing.T) {
 	childT10(t, "t10-unstable", "T10 second sample: not a stable limit: the second sample reached running", 11)
 }
 
-// A second sample that fails with the tenant at another count does not
-// confirm the limit either.
 func TestM2_FakeT10LimitAtAnotherCount(t *testing.T) {
 	childT10(t, "t10-moved", "T10 second sample: not a stable limit: the second sample failed with the tenant at 12 VMs, the first failure at 11", 11)
 }
 
-// A VM of the first failure's batch is still being created when growth
-// ends: the confirmation does not start, and T10 fails as not settled,
-// before any sample could take that VM's later failure for its own.
 func TestM2_FakeT10PendingVMNotSettled(t *testing.T) {
 	childT10(t, "t10-pending-fails", "T10 not settled: 1 VMs of the test still neither running nor gone", 10)
 }
 
-// Another VM of the test fails while the second sample runs, and the
-// sample's own VM runs: the sample is inconclusive, never a confirmation
-// at the same count.
 func TestM2_FakeT10OtherVMFailsDuringSample(t *testing.T) {
 	childT10(t, "t10-other-fails", "T10 second sample: not confirmed: the second sample was inconclusive: another VM of the test failed during the sample", 11)
 }
 
-// When the create after freeing a VM fails, the limit is not confirmed.
 func TestM2_FakeT10FreedCreateFails(t *testing.T) {
 	childT10(t, "t10-freed-fails", "T10 after freeing one VM: the create after freeing one VM failed: failed", 12)
 }
 
 func TestM2_T10Helpers(t *testing.T) {
-	// Real hclog lines, with the implied args the plugin's Init adds.
 	var buf strings.Builder
 	lg := hclog.New(&hclog.LoggerOptions{Name: "plugin", Output: &buf, Level: hclog.Trace}).With("group", "m2t-s", "region", "br-se1")
 	lg.Debug("instance created", "instance", m2FixtureVMID, "name", "m2t-s-0123abcd")

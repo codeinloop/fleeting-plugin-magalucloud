@@ -12,7 +12,6 @@ const testTimeout = 10 * time.Minute
 
 var testCreatedAt = time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 
-// within builds an Input whose creation timeout has not been exceeded.
 func within(state, status string) Input {
 	return Input{
 		State:           state,
@@ -23,7 +22,6 @@ func within(state, status string) Input {
 	}
 }
 
-// expired builds an Input whose creation timeout has been exceeded.
 func expired(state, status string) Input {
 	in := within(state, status)
 	in.Now = testCreatedAt.Add(testTimeout + time.Minute)
@@ -40,7 +38,7 @@ var (
 	resCreating = Result{State: provider.StateCreating}
 	resDeleting = Result{State: provider.StateDeleting}
 	resDeleted  = Result{State: provider.StateDeleted}
-	// D-058: rules 2, 3 and 5 report deleting, never timeout.
+
 	resCreErr   = Result{State: provider.StateDeleting, Action: ActionDelete, CreationError: true}
 	resTimedOut = Result{State: provider.StateDeleting, Action: ActionDelete, TimedOut: true}
 	resSelfWait = Result{State: provider.StateDeleting}
@@ -65,10 +63,7 @@ func runMapCases(t *testing.T, cases []mapCase) {
 	}
 }
 
-// statusCases holds one realistic case per known `status` literal (QST-001).
-// TestStatusCasesCoverKnownStatuses keeps it in sync with knownStatuses.
 var statusCases = []mapCase{
-	// NIC operations: rule 7.
 	{"attaching_nic", within("running", "attaching_nic"), resRunning},
 	{"attaching_nic_error", within("running", "attaching_nic_error"), resRunning},
 	{"detaching_nic", within("running", "detaching_nic"), resRunning},
@@ -76,11 +71,9 @@ var statusCases = []mapCase{
 	{"detach_nic_pending", within("running", "detach_nic_pending"), resRunning},
 	{"detaching_nic_error", within("running", "detaching_nic_error"), resRunning},
 
-	// Creation in progress: rule 5.
 	{"provisioning", within("new", "provisioning"), resCreating},
 	{"creating", within("new", "creating"), resCreating},
 
-	// Creation errors: rule 3.
 	{"creating_error", within("error", "creating_error"), resCreErr},
 	{"creating_error_gpu", within("error", "creating_error_gpu"), resCreErr},
 	{"creating_network_error", within("error", "creating_network_error"), resCreErr},
@@ -93,10 +86,8 @@ var statusCases = []mapCase{
 	{"creating_error_quota_network", within("error", "creating_error_quota_network"), resCreErr},
 	{"creating_error_capacity terraform only", within("error", "creating_error_capacity"), resCreErr},
 
-	// Ready: rule 6.
 	{"completed", within("running", "completed"), resRunning},
 
-	// Retype: rule 7.
 	{"retyping_pending", within("running", "retyping_pending"), resRunning},
 	{"retyping", within("stopped", "retyping"), resRunning},
 	{"retyping_confirmed", within("running", "retyping_confirmed"), resRunning},
@@ -106,7 +97,6 @@ var statusCases = []mapCase{
 	{"retyping_error_quota", within("stopped", "retyping_error_quota"), resRunning},
 	{"retyping_error_capacity docs only", within("stopped", "retyping_error_capacity"), resRunning},
 
-	// Stop, suspend, reboot: rule 7.
 	{"stopping_pending", within("running", "stopping_pending"), resRunning},
 	{"stopping", within("running", "stopping"), resRunning},
 	{"stopping_error", within("running", "stopping_error"), resRunning},
@@ -117,12 +107,10 @@ var statusCases = []mapCase{
 	{"rebooting", within("running", "rebooting"), resRunning},
 	{"rebooting_error", within("running", "rebooting_error"), resRunning},
 
-	// Start: rule 5 while in progress, rule 7 on error.
 	{"starting_pending", within("stopped", "starting_pending"), resCreating},
 	{"starting", within("stopped", "starting"), resCreating},
 	{"starting_error", within("stopped", "starting_error"), resRunning},
 
-	// Delete: rule 4 in progress, rule 7 on error (D-024), rule 1 when done.
 	{"deleting_pending", within("running", "deleting_pending"), resDeleting},
 	{"deleting", within("running", "deleting"), resDeleting},
 	{"deleting_error", within("error", "deleting_error"), resRunning},
@@ -135,8 +123,6 @@ func TestMapEveryStatus(t *testing.T) {
 	runMapCases(t, statusCases)
 }
 
-// oasStatuses is the InstanceV1Status enum copied from QST-001 evidence (b),
-// kept here as an independent audit copy of the production table.
 var oasStatuses = []string{
 	"attaching_nic", "attaching_nic_error", "detaching_nic", "attach_nic_pending",
 	"detach_nic_pending", "detaching_nic_error", "provisioning", "creating",
@@ -152,8 +138,6 @@ var oasStatuses = []string{
 	"deleting_network_error", "deleted",
 }
 
-// extraStatuses are the literals outside the OpenAPI enum (QST-001 evidence
-// (f) and (j)).
 var extraStatuses = []string{"creating_error_capacity", "retyping_error_capacity"}
 
 func TestKnownStatusesMatchDiscovery(t *testing.T) {
@@ -219,13 +203,11 @@ func TestMapEveryState(t *testing.T) {
 func TestMapPrecedence(t *testing.T) {
 	t.Parallel()
 	runMapCases(t, []mapCase{
-		// Rule 1 beats everything.
 		{"deleted state beats self-deleted", selfDeleted(within("deleted", "deleting")), resDeleted},
 		{"deleted status beats self-deleted", selfDeleted(within("running", "deleted")), resDeleted},
 		{"deleted state beats creation error", within("deleted", "creating_error"), resDeleted},
 		{"deleted state beats creating timeout", expired("deleted", "creating"), resDeleted},
 
-		// Rule 2.
 		{"self-deleted beats creation error", selfDeleted(within("error", "creating_error_quota_vcpu")), resReissue},
 		{"self-deleted beats deleting", selfDeleted(within("running", "deleting")), resSelfWait},
 		{"self-deleted deleting_pending waits", selfDeleted(within("running", "deleting_pending")), resSelfWait},
@@ -234,17 +216,14 @@ func TestMapPrecedence(t *testing.T) {
 		{"self-deleted deleting_network_error reissues", selfDeleted(within("error", "deleting_network_error")), resReissue},
 		{"self-deleted creating beats timeout", selfDeleted(expired("new", "creating")), resReissue},
 
-		// Rule 3.
 		{"creation error beats creating with state new", within("new", "creating_error"), resCreErr},
 		{"creation error is not a timeout", expired("new", "creating_error_quota_ram"), resCreErr},
 		{"creating is not a creation error", within("running", "creating"), resCreating},
 		{"error outside creating_ is not a creation error", within("error", "stopping_error"), resRunning},
 
-		// Rule 4.
 		{"deleting beats state new", expired("new", "deleting"), resDeleting},
 		{"deleting_pending beats state new", within("new", "deleting_pending"), resDeleting},
 
-		// Rule 5.
 		{"state new any status within timeout", within("new", "completed"), resCreating},
 		{"state new any status timeout exceeded", expired("new", "completed"), resTimedOut},
 		{"provisioning timeout exceeded", expired("new", "provisioning"), resTimedOut},
@@ -252,7 +231,6 @@ func TestMapPrecedence(t *testing.T) {
 		{"stopped starting timeout exceeded", expired("stopped", "starting"), resTimedOut},
 		{"running starting_pending timeout exceeded", expired("running", "starting_pending"), resTimedOut},
 
-		// Rule 6 and 7 ignore the timeout.
 		{"running completed after timeout", expired("running", "completed"), resRunning},
 		{"running rebooting is unhealthy running", within("running", "rebooting"), resRunning},
 		{"stopped completed after timeout", expired("stopped", "completed"), resRunning},
@@ -292,8 +270,6 @@ func TestMapUnknownLiterals(t *testing.T) {
 	})
 }
 
-// noCreatedAt builds an Input with a zero CreatedAt and a Now far past any
-// creation timeout (D-039).
 func noCreatedAt(state, status string) Input {
 	in := expired(state, status)
 	in.CreatedAt = time.Time{}
@@ -304,7 +280,6 @@ func TestMapMissingCreatedAt(t *testing.T) {
 	t.Parallel()
 	missing := Result{State: provider.StateCreating, MissingCreatedAt: true}
 	runMapCases(t, []mapCase{
-		// Rule 5 never times out without created_at.
 		{"state new", noCreatedAt("new", "completed"), missing},
 		{"provisioning", noCreatedAt("new", "provisioning"), missing},
 		{"creating", noCreatedAt("new", "creating"), missing},
@@ -314,7 +289,6 @@ func TestMapMissingCreatedAt(t *testing.T) {
 			State: provider.StateCreating, MissingCreatedAt: true, Unknown: true,
 		}},
 
-		// Other rules ignore created_at.
 		{"creation error still deletes", noCreatedAt("error", "creating_error_quota_vcpu"), resCreErr},
 		{"creation error with state new still deletes", noCreatedAt("new", "creating_network_error"), resCreErr},
 		{"deleted", noCreatedAt("deleted", "deleted"), resDeleted},
@@ -323,14 +297,11 @@ func TestMapMissingCreatedAt(t *testing.T) {
 		{"running completed", noCreatedAt("running", "completed"), resRunning},
 		{"stopped", noCreatedAt("stopped", "completed"), resRunning},
 
-		// Non-zero created_at behaves as before.
 		{"non-zero within timeout", within("new", "creating"), resCreating},
 		{"non-zero timeout exceeded", expired("new", "creating"), resTimedOut},
 	})
 }
 
-// D-058: no combination of literals, age, created_at or self-deletion ever
-// maps to timeout.
 func TestMapNeverTimeout(t *testing.T) {
 	t.Parallel()
 	states := append(make([]string, 0, 2+len(knownStates)), "", "warming_up")
