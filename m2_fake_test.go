@@ -151,6 +151,11 @@ type m2Fake struct {
 	// external are the IDs of resources a scenario adds as another
 	// workload's: the audit treats them as pre-existing.
 	external []string
+	// pluginCreates counts the plugin's VM creates. The one numbered
+	// provisioningCreate, from 1, stays in creation: it is provisioning.
+	pluginCreates      int
+	provisioningCreate int
+	provisioning       *m2FakeVM
 	// ledgerPath is checked on every helper create: its last line must be
 	// the intent of that create.
 	ledgerPath string
@@ -503,6 +508,8 @@ func (f *m2Fake) route(method, path string, q url.Values, body []byte, helper bo
 	case method == http.MethodPost && p == "/compute/v1/instances":
 		if helper {
 			f.checkIntent(m2TypeVM, req.Name)
+		} else {
+			f.pluginCreates++
 		}
 		if f.rateLimitLabel != "" && slices.Contains(req.Labels, f.rateLimitLabel) {
 			return http.StatusTooManyRequests, errBody("too_many_requests")
@@ -529,6 +536,9 @@ func (f *m2Fake) route(method, path string, q url.Values, body []byte, helper bo
 			vm = f.newVM(req, req.Labels)
 			if !helper && f.hidePluginVMs {
 				vm.hidden = m2FakeForever
+			}
+			if !helper && f.pluginCreates == f.provisioningCreate {
+				vm.State, vm.Status, f.provisioning = "new", "provisioning", vm
 			}
 			probes := 0
 			for _, x := range f.vms {

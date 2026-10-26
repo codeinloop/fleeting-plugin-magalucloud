@@ -1057,6 +1057,32 @@ func TestCreationPauseRestarts(t *testing.T) {
 	}
 }
 
+// A restart whose clock reads earlier than the failure that started the
+// running pause, as an Update that read its clock before an Increase failed,
+// never shortens it.
+func TestCreationPauseRestartNeverShortens(t *testing.T) {
+	f := newLifecycleFake()
+	f.FailNext(fake.MethodCreateInstance, fake.APIError(500, "create_instance.error"))
+	g, _ := initLifecycle(t, f, nil)
+	ctx := context.Background()
+
+	advance(g, 30*time.Second)
+	if n, _ := g.Increase(ctx, 1); n != 0 { // paused until t0+90s
+		t.Fatal("a failing create was accepted")
+	}
+	g.now = func() time.Time { return t0 }
+	f.AddInstanceIn(memberName, "new", "creating_error", groupLabel)
+	update(t, g) // a new failure seen at t0 would end its pause at t0+60s
+	g.now = func() time.Time { return t0.Add(80 * time.Second) }
+	if n, err := g.Increase(ctx, 1); n != 0 || !errors.Is(err, errCreationsPaused) {
+		t.Errorf("Increase at t0+80s = %d, %v; want the pause that ends at t0+90s", n, err)
+	}
+	g.now = func() time.Time { return t0.Add(90 * time.Second) }
+	if n, err := g.Increase(ctx, 1); n != 1 || err != nil {
+		t.Errorf("Increase at t0+90s = %d, %v; want 1", n, err)
+	}
+}
+
 // A create cut short by the caller's own cancellation is not a creation
 // failure: it starts no pause.
 func TestCreationPauseNotOnCancel(t *testing.T) {

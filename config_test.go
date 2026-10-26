@@ -410,6 +410,8 @@ func TestResolveValidation(t *testing.T) {
 		{"label underscore", func(c *PluginConfig) { c.Labels = []string{"a_b"} }, labelFormMsg},
 		{"label upper case", func(c *PluginConfig) { c.Labels = []string{"M2-Case"} }, labelFormMsg},
 		{"label title case", func(c *PluginConfig) { c.Labels = []string{"Prod"} }, labelFormMsg},
+		{"label upper case inside", func(c *PluginConfig) { c.Labels = []string{"aBc"} }, labelFormMsg},
+		{"label upper case after a hyphen", func(c *PluginConfig) { c.Labels = []string{"team-Ci"} }, labelFormMsg},
 		{"label non-ASCII", func(c *PluginConfig) { c.Labels = []string{"ação"} }, labelFormMsg},
 		{"label leading hyphen", func(c *PluginConfig) { c.Labels = []string{"-ci"} }, labelFormMsg},
 		{"label trailing hyphen", func(c *PluginConfig) { c.Labels = []string{"ci-"} }, labelFormMsg},

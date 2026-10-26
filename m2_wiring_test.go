@@ -65,16 +65,18 @@ func (r m2ChildReport) Run(t *testing.T, name string) m2ChildRun {
 
 // m2ChildScenarios are the scenarios a child can run.
 var m2ChildScenarios = map[string]func(*testing.T) m2ChildReport{
-	"env-before-fake": m2ChildEnvBeforeFake,
-	"foreign-sg":      m2ChildForeignSG,
-	"listing-blind":   m2ChildListingBlind,
-	"short-deadline":  m2ChildShortDeadline,
-	"t10-no-limit":    m2ChildT10NoLimit,
-	"t10-lifetime":    m2ChildT10Lifetime,
-	"t10-unstable":    m2ChildT10Unstable,
-	"t10-moved":       m2ChildT10Moved,
-	"t10-freed-fails": m2ChildT10FreedFails,
-	"t04b-stuck":      m2ChildT04bStuck,
+	"env-before-fake":   m2ChildEnvBeforeFake,
+	"foreign-sg":        m2ChildForeignSG,
+	"listing-blind":     m2ChildListingBlind,
+	"short-deadline":    m2ChildShortDeadline,
+	"t10-no-limit":      m2ChildT10NoLimit,
+	"t10-lifetime":      m2ChildT10Lifetime,
+	"t10-unstable":      m2ChildT10Unstable,
+	"t10-moved":         m2ChildT10Moved,
+	"t10-freed-fails":   m2ChildT10FreedFails,
+	"t10-pending-fails": m2ChildT10PendingFails,
+	"t10-other-fails":   m2ChildT10OtherFails,
+	"t04b-stuck":        m2ChildT04bStuck,
 	// Any label over 30 characters refuses the base labels; a third label is
 	// refused in the other.
 	"t04b-base-refused": m2ChildT04bRule(func(ls []string) bool {

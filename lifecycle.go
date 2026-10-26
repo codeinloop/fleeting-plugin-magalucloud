@@ -78,11 +78,15 @@ type tracker struct {
 }
 
 // pauseCreations starts, or restarts, the creation pause at now and returns
-// when it ends.
+// when it ends. A restart never shortens a pause: Update reads its clock
+// before its loop, so its now may be earlier than that of a failure an
+// Increase recorded in the meantime.
 func (t *tracker) pauseCreations(now time.Time) time.Time {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.pausedUntil = now.Add(creationPause)
+	if until := now.Add(creationPause); until.After(t.pausedUntil) {
+		t.pausedUntil = until
+	}
 	return t.pausedUntil
 }
 
