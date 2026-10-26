@@ -1,5 +1,3 @@
-// Command fleeting-plugin-magalucloud is the GitLab Runner fleeting plugin
-// for Magalu Cloud.
 package main
 
 import (
@@ -9,6 +7,5 @@ import (
 )
 
 func main() {
-	// Stdout is the go-plugin handshake pipe: never write to it directly.
 	plugin.Main(&magalucloud.InstanceGroup{}, magalucloud.Version)
 }
