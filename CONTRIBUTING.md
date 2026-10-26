@@ -25,9 +25,11 @@ AI-assisted software development:
 
 - Code, identifiers, log messages and error messages are written in English.
   The README is bilingual (English and Portuguese).
-- The code has no comments. Names and tests carry the intent. Only the
-  directives that tools read are allowed, such as `//go:build` and
-  `//nolint:<linters>` (without a trailing explanation).
+- The code has no comments. Names and tests carry the intent. Only what
+  tools read stays: `//go:build`, `//nolint:<linters>` (without a trailing
+  explanation), shebangs, `#cloud-config` and go.mod's `// indirect`. The
+  user-facing example `docs/examples/config.toml`, and its copies in the two
+  READMEs, keep their explanatory comments.
 - Commits follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
   The commit messages decide the next version (see [Releases](#releases)).
 - Versions follow [SemVer](https://semver.org/). Release tags look like `v1.2.3`

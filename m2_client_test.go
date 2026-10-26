@@ -146,6 +146,15 @@ func m2SessionFootprint(ctx context.Context, c *m2Client, session string) (int, 
 			n++
 		}
 	}
+	imgs, err := c.ListCustomImages(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, img := range imgs {
+		if img.Name == m2Prefix+"img-"+session {
+			n++
+		}
+	}
 	return n, nil
 }
 
@@ -473,6 +482,11 @@ func (c *m2Client) ListCustomImages(ctx context.Context) ([]compute.CustomImage,
 	return out, err
 }
 
+func (c *m2Client) GetCustomImage(ctx context.Context, id string) (*compute.CustomImage, error) {
+	img, err := c.vmReads.Images().GetCustom(ctx, id)
+	return img, m2Wrap("getting custom image "+id, err)
+}
+
 func (c *m2Client) DeleteCustomImage(ctx context.Context, id string) error {
 	return m2Wrap("deleting custom image "+id, c.vmDeletes.Images().DeleteCustom(ctx, id))
 }
@@ -766,6 +780,24 @@ func m2CreateSnapshot(ctx context.Context, env *m2Env, name, vmID string) (strin
 			Instance: compute.IDOrName{ID: m2Ptr(vmID)},
 		})
 		return id, m2Wrap("creating snapshot "+name, err)
+	})
+}
+
+func m2CreateCustomImage(ctx context.Context, env *m2Env, name, url string) (string, error) {
+	if !strings.HasPrefix(name, m2Prefix) {
+		return "", fmt.Errorf("custom image name %q must start with %s", name, m2Prefix)
+	}
+	return m2CreateRecorded(ctx, env.client, env.ledger, m2TypeImage, name, func(ctx context.Context) (string, error) {
+		id, err := env.client.vmCreates.Images().CreateCustom(ctx, compute.CreateCustomImageRequest{
+			Name:         name,
+			Platform:     compute.PlatformLinux,
+			Architecture: compute.ArchitectureX86_64,
+			License:      compute.LicenseUnlicensed,
+			URL:          url,
+			Requirements: &compute.MinimumRequirements{VCPU: 1, RAM: 1, Disk: 10},
+			Description:  m2Ptr("M2 integration tests"),
+		})
+		return id, m2Wrap("importing custom image "+name, err)
 	})
 }
 

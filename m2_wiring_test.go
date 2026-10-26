@@ -48,26 +48,33 @@ func (r m2ChildReport) Run(t *testing.T, name string) m2ChildRun {
 }
 
 var m2ChildScenarios = map[string]func(*testing.T) m2ChildReport{
-	"env-before-fake":   m2ChildEnvBeforeFake,
-	"foreign-sg":        m2ChildForeignSG,
-	"listing-blind":     m2ChildListingBlind,
-	"short-deadline":    m2ChildShortDeadline,
-	"t10-no-limit":      m2ChildT10NoLimit,
-	"t10-lifetime":      m2ChildT10Lifetime,
-	"t10-unstable":      m2ChildT10Unstable,
-	"t10-moved":         m2ChildT10Moved,
-	"t10-freed-fails":   m2ChildT10FreedFails,
-	"t10-pending-fails": m2ChildT10PendingFails,
-	"t10-other-fails":   m2ChildT10OtherFails,
-	"t04b-stuck":        m2ChildT04bStuck,
+	"env-before-fake":     m2ChildEnvBeforeFake,
+	"foreign-sg":          m2ChildForeignSG,
+	"listing-blind":       m2ChildListingBlind,
+	"short-deadline":      m2ChildShortDeadline,
+	"t10-no-limit":        m2ChildT10NoLimit,
+	"t10-lifetime":        m2ChildT10Lifetime,
+	"t10-unstable":        m2ChildT10Unstable,
+	"t10-moved":           m2ChildT10Moved,
+	"t10-freed-fails":     m2ChildT10FreedFails,
+	"t10-pending-fails":   m2ChildT10PendingFails,
+	"t10-other-fails":     m2ChildT10OtherFails,
+	"t10-hidden-vm":       m2ChildT10HiddenVM,
+	"t10-tenant-not-free": m2ChildT10TenantNotFree,
+	"t04b-stuck":          m2ChildT04bStuck,
 
 	"t04b-base-refused": m2ChildT04bRule(func(ls []string) bool {
 		return slices.ContainsFunc(ls, func(l string) bool { return len(l) > 30 })
 	}),
-	"t04b-two-labels": m2ChildT04bRule(func(ls []string) bool { return len(ls) > 2 }),
-	"t11-stuck":       m2ChildT11Stuck,
-	"t11-leaves-vm":   m2ChildT11Leaving(m2FakeTenant),
-	"t11-foreign-sg":  m2ChildT11Leaving(m2FakeForeignSG),
+	"t04b-two-labels":          m2ChildT04bRule(func(ls []string) bool { return len(ls) > 2 }),
+	"t11-stuck":                m2ChildT11Stuck,
+	"t11-leaves-vm":            m2ChildT11Leaving(m2FakeTenant),
+	"t11-foreign-sg":           m2ChildT11Leaving(m2FakeForeignSG),
+	"t06-runs-first":           m2ChildT06(m2FakeTenant),
+	"t06-delete-refused":       m2ChildT06(m2FakeT06DeleteRefused),
+	"t09-import-refused":       m2ChildT09(m2FakeT09Tenant(func(f *m2Fake) { f.imageImportStatus = http.StatusForbidden })),
+	"t09-import-fails":         m2ChildT09(m2FakeT09Tenant(func(f *m2Fake) { f.imageFinal = "importing_error" })),
+	"t09-image-delete-refused": m2ChildT09(m2FakeT09Tenant(func(f *m2Fake) { f.imageDeleteRefusals = 1 })),
 }
 
 func TestM2_FakeChild(t *testing.T) {
@@ -187,15 +194,21 @@ func m2ChildShortDeadline(t *testing.T) m2ChildReport {
 	m2T10Need = m2T10WorstCase + m2T10Margin
 	m2T04bNeed = m2T04bWorstCase + m2T04bMargin
 	m2T11Need = m2T11WorstCase + m2T11Margin
+	m2T06Need = m2T06WorstCase + m2T06Margin
+	m2T09Need = m2T09WorstCase + m2T09Margin
 	s1 := m2FakeEnv(t, f, m2FakeSession)
 	t10 := m2FakeEnv(t, f, "20261025123046-beef")
 	t04b := m2FakeEnv(t, f, "20261025123047-cafe")
 	t11 := m2FakeEnv(t, f, "20261025123050-d11d")
+	t06 := m2FakeEnv(t, f, "20261025123048-d06d")
+	t09 := m2FakeEnv(t, f, "20261025123049-d09d")
 	return m2ChildReport{Runs: []m2ChildRun{
 		m2ChildSession(t, f, s1, "session1", m2RunSession1),
 		m2ChildSession(t, f, t10, "T10", m2RunT10),
 		m2ChildSession(t, f, t04b, "T04b", m2RunT04b),
 		m2ChildSession(t, f, t11, "T11", m2RunT11),
+		m2ChildSession(t, f, t06, "T06", m2RunT06),
+		m2ChildSession(t, f, t09, "T09", m2RunT09),
 	}}
 }
 
@@ -251,9 +264,11 @@ func TestM2_FakeShortDeadlineRefused(t *testing.T) {
 	rep := m2RunChild(t, "short-deadline", 10*time.Minute)
 	for _, tc := range []struct{ name, timeout string }{
 		{"session1", "-timeout 160m"},
-		{"T10", "-timeout 60m"},
+		{"T10", "-timeout 70m"},
 		{"T04b", "-timeout 200m"},
 		{"T11", "-timeout 70m"},
+		{"T06", "-timeout 50m"},
+		{"T09", "-timeout 70m"},
 	} {
 		run := rep.Run(t, tc.name)
 		if run.Passed || run.Requests != 0 {

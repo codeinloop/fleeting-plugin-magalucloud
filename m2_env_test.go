@@ -48,6 +48,9 @@ type m2Config struct {
 	Session string
 
 	SSHSourceIP string
+	T06Ready    time.Duration
+
+	T10AllowTenantFull bool
 
 	Dir string
 }
@@ -71,12 +74,21 @@ func m2LoadConfig(lookup func(string) (string, bool), home string, now time.Time
 		CleanupApply: get("M2_CLEANUP_APPLY", "") == "yes",
 		Session:      get("M2_SESSION", ""),
 		Dir:          dir,
+
+		T10AllowTenantFull: get("M2_T10_ALLOW_TENANT_FULL", "") == "yes",
 	}
 	if cfg.Session == "" {
 		cfg.Session = m2NewSession(now)
 	}
 
 	var errs []error
+	if v := get("M2_T06_READY", ""); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			errs = append(errs, fmt.Errorf("M2_T06_READY %q must be a positive Go duration, such as 20s", v))
+		}
+		cfg.T06Ready = d
+	}
 	if cfg.Region != RegionBRSE1 && cfg.Region != RegionBRNE1 {
 		errs = append(errs, fmt.Errorf("M2_REGION %q must be %q or %q", cfg.Region, RegionBRSE1, RegionBRNE1))
 	}

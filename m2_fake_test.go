@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,10 +52,12 @@ const (
 	m2FakeOtherSG    = "00000000-0000-4000-d000-000000000032"
 	m2FakeOtherIP    = "00000000-0000-4000-d000-000000000041"
 	m2FakeOtherIPVal = "203.0.113.41"
+	m2FakeProdImage  = "00000000-0000-4000-d000-000000000061"
+	m2FakeOtherImage = "00000000-0000-4000-d000-000000000062"
 )
 
 var m2FakePreexisting = []string{m2FakeProdVM, m2FakeProdIP, m2FakeOtherVM, m2FakeLongerVM, m2FakeLooseVM,
-	m2FakeOtherSnap, m2FakeDefaultSG, m2FakeOtherSG, m2FakeOtherIP}
+	m2FakeOtherSnap, m2FakeDefaultSG, m2FakeOtherSG, m2FakeOtherIP, m2FakeProdImage, m2FakeOtherImage}
 
 type m2FakeVM struct {
 	ID, Name, State, Status, PortID string
@@ -67,6 +70,18 @@ type m2FakeVM struct {
 	undeletable bool
 
 	ErrorSlug string
+
+	PluginN int
+
+	UserData string
+
+	ImageID string
+}
+
+type m2FakeImage struct {
+	ID, Name, Status string
+	Gone             bool
+	steps            []string
 }
 
 const m2FakeForever = math.MaxInt
@@ -86,14 +101,15 @@ type m2FakeNamed struct {
 type m2FakeReq struct{ Method, Path, Query, UA string }
 
 type m2Fake struct {
-	mu    sync.Mutex
-	reqs  []m2FakeReq
-	vms   []*m2FakeVM
-	ips   []*m2FakeIP
-	snaps []*m2FakeNamed
-	sgs   []*m2FakeNamed
-	rules map[string][]map[string]any
-	seq   int
+	mu     sync.Mutex
+	reqs   []m2FakeReq
+	vms    []*m2FakeVM
+	ips    []*m2FakeIP
+	snaps  []*m2FakeNamed
+	sgs    []*m2FakeNamed
+	images []*m2FakeImage
+	rules  map[string][]map[string]any
+	seq    int
 
 	restoreInherits bool
 
@@ -130,6 +146,20 @@ type m2Fake struct {
 	provisioningCreate int
 	provisioning       *m2FakeVM
 
+	hiddenCreate int
+
+	pluginStuck bool
+
+	refusePluginDeletes bool
+
+	initLogs func(n int, vm *m2FakeVM) (int, []string)
+
+	imageImportStatus   int
+	imageSteps          []string
+	imageFinal          string
+	imageDeleteRefusals int
+	imageStuckDeleting  bool
+
 	ledgerPath string
 	violations []string
 }
@@ -150,6 +180,11 @@ func m2InstallFake(t *testing.T, f *m2Fake) *m2Fake {
 	prevListedFor, prevListedPoll := m2ListedFor, m2ListedPoll
 	prevT11Need, prevT11Observe, prevT11Gone := m2T11Need, m2T11ObserveFor, m2T11GoneFor
 	prevT11IP, prevT11SG, prevT11SGPoll, prevT11Skip := m2T11IPFor, m2T11SGFor, m2T11SGPoll, m2T11SkipExecute
+	prevT06Need, prevT06Ready, prevT06Poll := m2T06Need, m2T06MinReady, m2T06Poll
+	prevT06Slack, prevT06Gone := m2T06SlackFor, m2T06GoneFor
+	prevT09Need, prevT09ImagePoll, prevT09Poll := m2T09Need, m2T09ImagePoll, m2T09Poll
+	prevT09Import, prevT09Running := m2T09ImportFor, m2T09RunningFor
+	prevT09Gone, prevT09ImageGone := m2T09GoneFor, m2T09ImageGoneFor
 	m2RecheckEvery, m2RecheckFor = 10*time.Millisecond, 3*time.Second
 	m2ResolveEvery, m2ResolveFor = 10*time.Millisecond, 200*time.Millisecond
 	m2Session1Need, m2T10Need, m2T10Poll = 0, 0, 10*time.Millisecond
@@ -161,6 +196,11 @@ func m2InstallFake(t *testing.T, f *m2Fake) *m2Fake {
 
 	m2T11Need, m2T11ObserveFor, m2T11GoneFor = 0, 20*time.Millisecond, 5*time.Second
 	m2T11IPFor, m2T11SGFor, m2T11SGPoll, m2T11SkipExecute = 2*time.Second, 2*time.Second, 10*time.Millisecond, true
+	m2T06Need, m2T06MinReady, m2T06Poll = 0, 300*time.Millisecond, 10*time.Millisecond
+	m2T06SlackFor, m2T06GoneFor = 2*time.Second, 2*time.Second
+	m2T09Need, m2T09ImagePoll, m2T09Poll = 0, 10*time.Millisecond, 10*time.Millisecond
+	m2T09ImportFor, m2T09RunningFor = 2*time.Second, 2*time.Second
+	m2T09GoneFor, m2T09ImageGoneFor = 2*time.Second, 2*time.Second
 	t.Cleanup(func() {
 		http.DefaultTransport, m2ReadLimit = prevTransport, prevRate
 		m2RecheckEvery, m2RecheckFor = prevRecheck, prevRecheckFor
@@ -172,6 +212,11 @@ func m2InstallFake(t *testing.T, f *m2Fake) *m2Fake {
 		m2ListedFor, m2ListedPoll = prevListedFor, prevListedPoll
 		m2T11Need, m2T11ObserveFor, m2T11GoneFor = prevT11Need, prevT11Observe, prevT11Gone
 		m2T11IPFor, m2T11SGFor, m2T11SGPoll, m2T11SkipExecute = prevT11IP, prevT11SG, prevT11SGPoll, prevT11Skip
+		m2T06Need, m2T06MinReady, m2T06Poll = prevT06Need, prevT06Ready, prevT06Poll
+		m2T06SlackFor, m2T06GoneFor = prevT06Slack, prevT06Gone
+		m2T09Need, m2T09ImagePoll, m2T09Poll = prevT09Need, prevT09ImagePoll, prevT09Poll
+		m2T09ImportFor, m2T09RunningFor = prevT09Import, prevT09Running
+		m2T09GoneFor, m2T09ImageGoneFor = prevT09Gone, prevT09ImageGone
 	})
 	return f
 }
@@ -192,6 +237,10 @@ func m2FakeTenant() *m2Fake {
 			{ID: m2FakeProdIP, IP: "203.0.113.40", PortID: m2FakeProdPort, CreatedAt: stamp},
 			{ID: m2FakeOtherIP, IP: m2FakeOtherIPVal, CreatedAt: stamp},
 		},
+		images: []*m2FakeImage{
+			{ID: m2FakeProdImage, Name: "golden-ubuntu", Status: "active"},
+			{ID: m2FakeOtherImage, Name: "m2t-img-" + m2FakeOther, Status: "active"},
+		},
 		snaps: []*m2FakeNamed{{ID: m2FakeOtherSnap, Name: "m2t-snap-" + m2FakeOther}},
 		sgs:   []*m2FakeNamed{{ID: m2FakeDefaultSG, Name: "default"}, {ID: m2FakeOtherSG, Name: "m2t-sg-" + m2FakeOther}},
 	}
@@ -207,6 +256,7 @@ func m2FakeOtherLedger(t *testing.T, dir string) {
 		l.Created(m2TypeVM, "m2t-"+m2FakeOther+"-0123abcd", m2FakeOtherVM, http.StatusCreated),
 		l.Created(m2TypeSnapshot, "m2t-snap-"+m2FakeOther, m2FakeOtherSnap, http.StatusCreated),
 		l.Created(m2TypeSecurityGroup, "m2t-sg-"+m2FakeOther, m2FakeOtherSG, http.StatusOK),
+		l.Created(m2TypeImage, "m2t-img-"+m2FakeOther, m2FakeOtherImage, http.StatusAccepted),
 		l.Address("m2t-"+m2FakeOther+"-0123abcd", m2FakeOtherIP, m2FakeOtherIPVal),
 		l.PluginCreate("m2t-"+m2FakeOther, 1),
 	); err != nil {
@@ -225,7 +275,7 @@ func m2FakeEnv(t *testing.T, f *m2Fake, session string) *m2Env {
 		t.Fatal(err)
 	}
 	vars := map[string]string{"M2_SSH_KEY_NAME": "m2t-key", "M2_SESSION": session, "M2_SSH_KEY_PATH": key,
-		"M2_SSH_SOURCE_IP": m2FakeSSHSource}
+		"M2_SSH_SOURCE_IP": m2FakeSSHSource, "M2_T10_ALLOW_TENANT_FULL": "yes"}
 	cfg, err := m2LoadConfig(func(k string) (string, bool) { v, ok := vars[k]; return v, ok }, t.TempDir(), time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -362,7 +412,28 @@ func (f *m2Fake) vmJSON(vm *m2FakeVM) map[string]any {
 	if vm.ErrorSlug != "" {
 		out["error"] = map[string]string{"slug": vm.ErrorSlug, "message": cmp.Or(f.quotaMessage, "tenant acme-corp has no quota left")}
 	}
+	if vm.ImageID != "" {
+		out["image"] = map[string]string{"id": vm.ImageID}
+	}
 	return out
+}
+
+func (f *m2Fake) imageID(name string) string {
+	if name == m2DefaultImage {
+		return "i1"
+	}
+	for _, img := range f.images {
+		if !img.Gone && img.Status == "active" && img.Name == name {
+			return img.ID
+		}
+	}
+	return ""
+}
+
+func (img *m2FakeImage) json() map[string]any {
+	return map[string]any{"id": img.ID, "name": img.Name, "status": img.Status, "platform": "linux", "license": "unlicensed",
+		"requirements": map[string]int{"vcpu": 1, "ram": 1, "disk": 10},
+		"metadata":     map[string]any{"format": "qcow2", "size": 618659840, "virtual_size": 3758096384}}
 }
 
 func (f *m2Fake) quotaHeld() int {
@@ -378,10 +449,18 @@ func (f *m2Fake) quotaHeld() int {
 type m2FakeCreate struct {
 	Name     string   `json:"name"`
 	Labels   []string `json:"labels"`
+	UserData string   `json:"user_data"`
 	Instance struct {
 		ID string `json:"id"`
 	} `json:"instance"`
-	Network *m2FakeNetwork `json:"network"`
+	Image struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"image"`
+
+	URL      string         `json:"url"`
+	Platform string         `json:"platform"`
+	Network  *m2FakeNetwork `json:"network"`
 }
 
 type m2FakeNetwork struct {
@@ -400,6 +479,10 @@ func (f *m2Fake) newPrivateVM(name string, labels []string) *m2FakeVM {
 func (f *m2Fake) newVM(req m2FakeCreate, labels []string) *m2FakeVM {
 	vm := &m2FakeVM{ID: f.id(), Name: req.Name, Labels: labels, State: "running", Status: "completed",
 		PortID: f.id(), CreatedAt: time.Now().UTC(), hidden: f.hideNewVMs}
+	if raw, err := base64.StdEncoding.DecodeString(req.UserData); err == nil {
+		vm.UserData = string(raw)
+	}
+	vm.ImageID = f.imageID(req.Image.Name)
 	public := true
 	if req.Network != nil {
 		if req.Network.AssociatePublicIP != nil {
@@ -477,6 +560,9 @@ func (f *m2Fake) route(method, path string, q url.Values, body []byte, helper bo
 		if f.labelRule != nil && f.labelRule(req.Labels) {
 			return http.StatusUnprocessableEntity, errBody("generic")
 		}
+		if req.Image.Name != "" && f.imageID(req.Image.Name) == "" {
+			return http.StatusNotFound, errBody("image_not_found")
+		}
 		if f.foldLabels {
 			for i, l := range req.Labels {
 				req.Labels[i] = strings.ToLower(l)
@@ -500,6 +586,15 @@ func (f *m2Fake) route(method, path string, q url.Values, body []byte, helper bo
 			if !helper && f.pluginCreates == f.provisioningCreate {
 				vm.State, vm.Status, f.provisioning = "new", "provisioning", vm
 			}
+			if !helper && f.pluginCreates == f.hiddenCreate {
+				vm.hidden = m2FakeForever
+			}
+			if !helper {
+				vm.PluginN = f.pluginCreates
+				if f.pluginStuck {
+					vm.State, vm.Status = "new", "provisioning"
+				}
+			}
 			probes := 0
 			for _, x := range f.vms {
 				if !x.Gone && strings.HasPrefix(x.Name, m2Prefix+"probe-") {
@@ -521,7 +616,7 @@ func (f *m2Fake) route(method, path string, q url.Values, body []byte, helper bo
 				return http.StatusOK, m2FakeJSON(f.vmJSON(vm))
 			}
 			if method == http.MethodDelete {
-				if vm.undeletable {
+				if vm.undeletable || (!helper && f.refusePluginDeletes) {
 					return http.StatusConflict, errBody("fake_conflict")
 				}
 				if f.stuckProbeDeletes > 0 && strings.HasPrefix(vm.Name, m2Prefix+"probe-") {
@@ -540,6 +635,21 @@ func (f *m2Fake) route(method, path string, q url.Values, body []byte, helper bo
 			}
 		}
 		return http.StatusNotFound, errBody("not_found")
+	case method == http.MethodGet && len(seg) == 5 && seg[0] == "compute" && seg[2] == "instances" && last == "init-logs":
+		for _, vm := range f.vms {
+			if vm.ID != seg[3] || vm.Gone {
+				continue
+			}
+			status, lines := http.StatusOK, []string{}
+			if f.initLogs != nil {
+				status, lines = f.initLogs(vm.PluginN, vm)
+			}
+			if status != http.StatusOK {
+				return status, errBody("fake_init_logs")
+			}
+			return http.StatusOK, m2FakeJSON(map[string]any{"logs": lines})
+		}
+		return http.StatusNotFound, errBody("not_found")
 	case method == http.MethodGet && p == "/compute/v1/instance-types":
 		page, meta := m2FakePage([]map[string]any{{"id": "t1", "name": "BV1-1-10", "vcpus": 1, "ram": 1024, "disk": 10, "status": "active"}}, q)
 		return http.StatusOK, m2FakeJSON(map[string]any{"instance_types": page, "meta": meta})
@@ -547,8 +657,54 @@ func (f *m2Fake) route(method, path string, q url.Values, body []byte, helper bo
 		page, meta := m2FakePage([]map[string]any{{"id": "i1", "name": "cloud-ubuntu-24.04 LTS", "status": "active"}}, q)
 		return http.StatusOK, m2FakeJSON(map[string]any{"images": page, "meta": meta})
 	case method == http.MethodGet && p == "/compute/v1/images/custom":
-		page, meta := m2FakePage([]map[string]any{}, q)
+		list := []map[string]any{}
+		for _, img := range f.images {
+			if !img.Gone && img.Status == "active" {
+				list = append(list, img.json())
+			}
+		}
+		page, meta := m2FakePage(list, q)
 		return http.StatusOK, m2FakeJSON(map[string]any{"images": page, "meta": meta})
+	case method == http.MethodPost && p == "/compute/v1/images/custom":
+		if helper {
+			f.checkIntent(m2TypeImage, req.Name)
+		}
+		if f.imageImportStatus != 0 {
+			return f.imageImportStatus, errBody("fake_image_refused")
+		}
+		img := &m2FakeImage{ID: f.id(), Name: req.Name, Status: cmp.Or(f.imageFinal, "active"), steps: []string{"pending", "importing"}}
+		if f.imageSteps != nil {
+			img.steps = slices.Clone(f.imageSteps)
+		}
+		f.images = append(f.images, img)
+		return http.StatusAccepted, m2FakeJSON(map[string]string{"id": img.ID})
+	case len(seg) == 5 && seg[0] == "compute" && seg[2] == "images" && seg[3] == "custom":
+		for _, img := range f.images {
+			if img.ID != last || img.Gone {
+				continue
+			}
+			switch method {
+			case http.MethodGet:
+				out := img.json()
+				if len(img.steps) > 0 {
+					out["status"], img.steps = img.steps[0], img.steps[1:]
+				}
+				return http.StatusOK, m2FakeJSON(out)
+			case http.MethodDelete:
+				if f.imageDeleteRefusals > 0 {
+					f.imageDeleteRefusals--
+					img.Status, img.steps = "deleting_error", nil
+					return http.StatusConflict, errBody("fake_conflict")
+				}
+				if f.imageStuckDeleting {
+					img.Status, img.steps = "deleting", nil
+					return http.StatusNoContent, ""
+				}
+				img.Gone = true
+				return http.StatusNoContent, ""
+			}
+		}
+		return http.StatusNotFound, errBody("not_found")
 	case method == http.MethodGet && p == "/compute/v1/snapshots":
 		var list []map[string]any
 		for _, x := range f.snaps {
@@ -724,6 +880,14 @@ func m2FakeAuditProblems(f *m2Fake, env *m2Env, extra ...string) []string {
 			add("pre-existing %s was deleted", x.Name)
 		case !pre[x.ID] && !x.Gone:
 			left = append(left, x.Name)
+		}
+	}
+	for _, img := range f.images {
+		switch {
+		case pre[img.ID] && img.Gone:
+			add("pre-existing image %s was deleted", img.Name)
+		case !pre[img.ID] && !img.Gone:
+			left = append(left, "image "+img.Name)
 		}
 	}
 	violations := slices.Clone(f.violations)

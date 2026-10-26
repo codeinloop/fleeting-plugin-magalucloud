@@ -465,12 +465,18 @@ func m2Signed(d time.Duration) string {
 }
 
 func m2WriteUserData(cfg m2Config) (string, error) {
-	path := filepath.Join(cfg.LogDir(), "user-data.yaml")
-	content := "#cloud-config\n# m2 canary " + m2RandomHex(16) + "\n"
+	path, _, err := m2WriteCanaryUserData(cfg)
+	return path, err
+}
+
+func m2WriteCanaryUserData(cfg m2Config) (path, canary string, err error) {
+	path = filepath.Join(cfg.LogDir(), "user-data.yaml")
+	canary = m2RandomHex(16)
+	content := "#cloud-config\n# m2 canary " + canary + "\n"
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		return "", fmt.Errorf("writing user data: %w", err)
+		return "", "", fmt.Errorf("writing user data: %w", err)
 	}
-	return path, nil
+	return path, canary, nil
 }
 
 func (s *m2S1) setup(t *testing.T) {

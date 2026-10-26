@@ -307,7 +307,7 @@ func (r *m2CleanupReport) Lines() []string {
 		c := r.count(typ)
 		line := fmt.Sprintf("%s: selected %d, deleted %d, failed %d, deleting %d, left %d, m2t- named but not selectable %d",
 			typ, c.Selected, c.Deleted, c.Failed, c.Deleting, c.Left, c.Unselected)
-		if typ == m2TypeVM || typ == m2TypePublicIP {
+		if typ == m2TypeVM || typ == m2TypePublicIP || typ == m2TypeImage {
 			line += fmt.Sprintf("; ledger records read by ID %d, gone %d, not confirmed deleted %d", c.Checked, c.Gone, c.Unconfirmed)
 		}
 		lines = append(lines, line)
@@ -580,7 +580,8 @@ func m2SweepLedger(ctx context.Context, c *m2Client, l *m2Ledger, scope m2Cleanu
 		rep.Errs = append(rep.Errs, err)
 		return out
 	}
-	return append(out, m2SweepIPs(ctx, c, l, idx, listed, opts, rep, logf)...)
+	out = append(out, m2SweepIPs(ctx, c, l, idx, listed, opts, rep, logf)...)
+	return append(out, m2SweepImages(ctx, c, l, idx, listed, opts, rep, logf)...)
 }
 
 func m2SweepTargets(idx *m2LedgerIndex, typ, region string) ([]m2LedgerRecord, []m2Unconfirmed) {
@@ -724,6 +725,65 @@ func m2SweepIPs(ctx context.Context, c *m2Client, l *m2Ledger, idx *m2LedgerInde
 	})
 	for _, rec := range left {
 		out = append(out, m2Unconfirmed{Type: m2TypePublicIP, ID: rec.ID, Name: rec.Name,
+			Why: "still exists " + opts.VMWait.String() + " after its delete"})
+	}
+	return out
+}
+
+func m2ImageGone(img *compute.CustomImage) bool {
+	return img != nil && img.Status == compute.ImageStatusDeleted
+}
+
+func m2SweepImages(ctx context.Context, c *m2Client, l *m2Ledger, idx *m2LedgerIndex, listed *m2Inventory,
+	opts m2CleanupOptions, rep *m2CleanupReport, logf func(string, ...any)) []m2Unconfirmed {
+	counts := rep.count(m2TypeImage)
+	targets, out := m2SweepTargets(idx, m2TypeImage, c.region)
+	var pending []m2LedgerRecord
+	for _, rec := range targets {
+		if _, ok := listed.Find(m2TypeImage, rec.ID); ok {
+			continue
+		}
+		counts.Checked++
+		unconfirmed := func(why string) {
+			out = append(out, m2Unconfirmed{Type: m2TypeImage, ID: rec.ID, Name: rec.Name, Why: why})
+		}
+		img, err := c.GetCustomImage(ctx, rec.ID)
+		if m2IsNotFound(err) || (err == nil && m2ImageGone(img)) {
+			counts.Gone++
+			m2ConfirmGone(l, opts, rep, rec)
+			continue
+		}
+		if err != nil {
+			rep.Errs = append(rep.Errs, err)
+			unconfirmed("its read failed")
+			continue
+		}
+		ok, why := m2SelectByLedger(m2TypeImage, img.Name, rec.ID, idx)
+		switch {
+		case !ok:
+			unconfirmed(why + ", not touched")
+		case !opts.Apply:
+			logf("would delete image %s %s (ledger, read by ID, status %s)", rec.Name, rec.ID, img.Status)
+			unconfirmed("dry run")
+		default:
+			logf("deleting image %s %s (ledger, read by ID, status %s)", rec.Name, rec.ID, img.Status)
+			if err := c.DeleteCustomImage(ctx, rec.ID); err != nil && !m2IsNotFound(err) {
+				counts.Failed++
+				rep.Errs = append(rep.Errs, err)
+			}
+			pending = append(pending, rec)
+		}
+	}
+
+	left := m2AwaitGone(ctx, pending, opts, func(ctx context.Context, id string) bool {
+		img, err := c.GetCustomImage(ctx, id)
+		return m2IsNotFound(err) || (err == nil && m2ImageGone(img))
+	}, func(rec m2LedgerRecord) {
+		counts.Deleted++
+		m2ConfirmGone(l, opts, rep, rec)
+	})
+	for _, rec := range left {
+		out = append(out, m2Unconfirmed{Type: m2TypeImage, ID: rec.ID, Name: rec.Name,
 			Why: "still exists " + opts.VMWait.String() + " after its delete"})
 	}
 	return out

@@ -48,7 +48,8 @@ const (
 	m2T10Margin = 15 * time.Minute
 )
 
-const m2T10ConfirmWait = m2T10ReadyWait + 2*m2T10PauseWait + 2*m2T10SampleWait + m2T10GoneWait
+const m2T10ConfirmWait = m2T10ReadyWait + 3*m2T10CreateBound + 2*m2T10PauseWait + 2*m2T10SampleWait +
+	m2T10DecreaseWait + m2T10GoneWait
 
 const m2T10Lifetime = m2T10GrowWindow + m2T10ConfirmWait + m2T10DecreaseWait + m2T10GoneWait
 
@@ -215,7 +216,14 @@ func m2QuotaKind(s string) string {
 	return "none named"
 }
 
+const m2T10TenantFullRefusal = "T10 fills the tenant up to its VM limit, so while it runs no other workload of the tenant, " +
+	"such as a production runner and its workers, can create a VM: run it only when nothing else needs to, " +
+	"and set M2_T10_ALLOW_TENANT_FULL=yes to confirm"
+
 func m2RunT10(t *testing.T, env *m2Env) {
+	if !env.cfg.T10AllowTenantFull {
+		t.Fatal(m2T10TenantFullRefusal)
+	}
 	deadline, hasDeadline := t.Deadline()
 	if err := m2CheckDeadline(time.Now(), deadline, hasDeadline, m2T10Need, "T10"); err != nil {
 		t.Fatal(err)
@@ -693,9 +701,7 @@ func (q *m2T10) confirm(t *testing.T) {
 }
 
 func (q *m2T10) freeOneAndCreate(t *testing.T) {
-	states := q.update(t)
-	running := slices.Sorted(maps.Keys(states))
-	running = slices.DeleteFunc(running, func(id string) bool { return states[id] != provider.StateRunning })
+	running := q.freeable(q.update(t))
 	if len(running) == 0 {
 		q.freedVerdict = "not checked: no VM of the test is running"
 		m2Errorf(t, "T10 %s", q.freedVerdict)
@@ -778,12 +784,7 @@ func (q *m2T10) teardown(t *testing.T) {
 		t.Skip("the plugin is not initialized")
 	}
 	env := q.env
-	all := maps.Clone(q.vms)
-	for id := range q.update(t) {
-		if _, ok := all[id]; !ok {
-			all[id] = ""
-		}
-	}
+	all := q.toDelete(t, q.update(t))
 	ids := slices.Sorted(maps.Keys(all))
 	ctx, cancel := context.WithTimeout(t.Context(), m2T10DecreaseWait)
 	start := time.Now()
@@ -803,10 +804,56 @@ func (q *m2T10) teardown(t *testing.T) {
 		m2Errorf(t, "%d VMs of T10 still exist after %s: the session cleanup takes over", len(left), m2T10GoneFor)
 	}
 	after := q.update(t)
-	env.sum.Addf("T10 teardown: the plugin's Update reports %d VMs", len(after))
-	if len(after) != 0 {
-		m2Errorf(t, "the plugin still reports %d VMs after the teardown", len(after))
+	ours := len(q.namedOurs(t, after))
+	for id := range after {
+		if _, ok := q.vms[id]; ok {
+			ours++
+		}
 	}
+	env.sum.Addf("T10 teardown: the plugin's Update reports %d VMs of the test", ours)
+	if ours != 0 {
+		m2Errorf(t, "the plugin still reports %d VMs of the test after the teardown", ours)
+	}
+}
+
+func (q *m2T10) toDelete(t *testing.T, states map[string]provider.State) map[string]string {
+	all := maps.Clone(q.vms)
+	maps.Copy(all, q.namedOurs(t, states))
+	return all
+}
+
+func (q *m2T10) freeable(states map[string]provider.State) []string {
+	running := slices.Sorted(maps.Keys(states))
+	return slices.DeleteFunc(running, func(id string) bool {
+		_, ours := q.vms[id]
+		return !ours || states[id] != provider.StateRunning
+	})
+}
+
+func (q *m2T10) namedOurs(t *testing.T, states map[string]provider.State) map[string]string {
+	out := map[string]string{}
+	var unknown int
+	for id := range states {
+		if _, ok := q.vms[id]; !ok {
+			unknown++
+		}
+	}
+	if unknown == 0 {
+		return out
+	}
+	vms, err := q.env.client.ListInstances(t.Context())
+	if err != nil {
+		m2Errorf(t, "listing the tenant's VMs: %v", err)
+		return out
+	}
+	for i := range vms {
+		_, reported := states[vms[i].ID]
+		_, logged := q.vms[vms[i].ID]
+		if name := m2Deref(vms[i].Name); reported && !logged && strings.HasPrefix(name, q.group+"-") {
+			out[vms[i].ID] = name
+		}
+	}
+	return out
 }
 
 func (q *m2T10) awaitGone(t *testing.T, vms map[string]string) []string {
@@ -933,6 +980,62 @@ func TestM2_FakeT10QuotaLimit(t *testing.T) {
 	}
 }
 
+func TestM2_FakeT10OtherNamesUntouched(t *testing.T) {
+	tenant := m2FakeGenericLimit(7)
+	var runner *m2FakeVM
+	tenant.onPluginCreate = func(*http.Request) {
+		tenant.mu.Lock()
+		defer tenant.mu.Unlock()
+		if runner == nil {
+			runner = tenant.newPrivateVM("runner-manager-1", []string{m2SessionGroupLabel(m2FakeSession)})
+			tenant.external = append(tenant.external, runner.ID)
+			tenant.quota++
+		}
+	}
+	f, env, passed := m2FakeT10(t, tenant)
+	if !passed {
+		t.Error("T10 failed with a VM of another name in the group")
+	}
+	m2WantLines(t, env, "T10 result: the limit is confirmed", "T10 teardown: 12 of 12 VMs confirmed gone")
+	f.mu.Lock()
+	gone := runner.Gone
+	f.mu.Unlock()
+	if gone {
+		t.Error("T10 deleted a VM named otherwise")
+	}
+}
+
+func TestM2_FakeT10OwnVMsOnly(t *testing.T) {
+	f := m2InstallFake(t, m2FakeTenant())
+	env := m2FakeEnv(t, f, m2FakeSession)
+	label := m2SessionGroupLabel(m2FakeSession)
+	f.mu.Lock()
+	logged := f.newPrivateVM("m2t-"+m2FakeSession+"-0a0a0a0a", []string{label})
+	unlogged := f.newPrivateVM("m2t-"+m2FakeSession+"-0b0b0b0b", []string{label})
+	runner := f.newPrivateVM("runner-manager-1", []string{label})
+	f.mu.Unlock()
+	q := &m2T10{env: env, group: env.cfg.GroupName(), vms: map[string]string{logged.ID: logged.Name}}
+	states := map[string]provider.State{logged.ID: provider.StateRunning, unlogged.ID: provider.StateRunning,
+		runner.ID: provider.StateRunning}
+	if got := q.freeable(states); !slices.Equal(got, []string{logged.ID}) {
+		t.Errorf("freeable() = %q, want only the logged VM", got)
+	}
+	if got := q.namedOurs(t, states); len(got) != 1 || got[unlogged.ID] != unlogged.Name {
+		t.Errorf("namedOurs() = %q, want only the VM with the plugin's name", got)
+	}
+	if got := slices.Sorted(maps.Keys(q.toDelete(t, states))); !slices.Equal(got, slices.Sorted(slices.Values([]string{logged.ID, unlogged.ID}))) {
+		t.Errorf("toDelete() = %q, want the logged VM and the one with the plugin's name", got)
+	}
+	for _, rq := range f.Requests() {
+		if strings.Contains(rq.Path, runner.ID) {
+			t.Errorf("T10 sent %s %s", rq.Method, rq.Path)
+		}
+	}
+	f.mu.Lock()
+	logged.Gone, unlogged.Gone, runner.Gone = true, true, true
+	f.mu.Unlock()
+}
+
 func TestM2_FakeT10HaltStopsIncrease(t *testing.T) {
 	f := m2InstallFake(t, m2FakeGenericLimit(0))
 	env := m2FakeEnv(t, f, m2FakeSession)
@@ -1046,6 +1149,14 @@ func m2ChildT10PendingFails(t *testing.T) m2ChildReport {
 	return m2ChildReport{Runs: []m2ChildRun{m2ChildSession(t, f, env, "T10", m2RunT10)}}
 }
 
+func m2ChildT10HiddenVM(t *testing.T) m2ChildReport {
+	tenant := m2FakeGenericLimit(7)
+	tenant.hiddenCreate = 6
+	f := m2InstallFake(t, tenant)
+	env := m2FakeEnv(t, f, m2FakeSession)
+	return m2ChildReport{Runs: []m2ChildRun{m2ChildSession(t, f, env, "T10", m2RunT10)}}
+}
+
 func m2ChildT10OtherFails(t *testing.T) m2ChildReport {
 	tenant := m2FakeGenericLimit(7)
 	f := m2InstallFake(t, tenant)
@@ -1084,6 +1195,30 @@ func childT10(t *testing.T, scenario, want string, creates int) {
 	}
 }
 
+func m2ChildT10TenantNotFree(t *testing.T) m2ChildReport {
+	f := m2InstallFake(t, m2FakeGenericLimit(7))
+	env := m2FakeEnv(t, f, m2FakeSession)
+	env.cfg.T10AllowTenantFull = false
+	return m2ChildReport{Runs: []m2ChildRun{m2ChildSession(t, f, env, "T10", m2RunT10)}}
+}
+
+func TestM2_FakeT10NeedsTheTenant(t *testing.T) {
+	rep := m2RunChild(t, "t10-tenant-not-free", time.Minute)
+	run := rep.Run(t, "T10")
+	if run.Passed || run.Requests != 0 {
+		t.Errorf("T10 without M2_T10_ALLOW_TENANT_FULL=yes: passed %v after %d requests; want a refusal before any", run.Passed, run.Requests)
+	}
+	if !strings.Contains(rep.Output, "set M2_T10_ALLOW_TENANT_FULL=yes to confirm") {
+		t.Error("T10 did not say why it refused")
+	}
+	for v, want := range map[string]bool{"yes": true, "": false, "YES": false, "1": false} {
+		cfg, err := m2LoadConfig(func(k string) (string, bool) { return v, k == "M2_T10_ALLOW_TENANT_FULL" }, t.TempDir(), m2FixtureTime)
+		if err != nil || cfg.T10AllowTenantFull != want {
+			t.Errorf("M2_T10_ALLOW_TENANT_FULL %q: %v, %v; want %v", v, cfg.T10AllowTenantFull, err, want)
+		}
+	}
+}
+
 func TestM2_FakeT10StopsAtTheCap(t *testing.T) {
 	childT10(t, "t10-no-limit", "T10 growth ended without a creation failure: the cap of 40 creates, 3 of them kept for the confirmation, was reached",
 		m2T10MaxVMs-m2T10Samples)
@@ -1103,6 +1238,10 @@ func TestM2_FakeT10LimitAtAnotherCount(t *testing.T) {
 
 func TestM2_FakeT10PendingVMNotSettled(t *testing.T) {
 	childT10(t, "t10-pending-fails", "T10 not settled: 1 VMs of the test still neither running nor gone", 10)
+}
+
+func TestM2_FakeT10HiddenVMNotSettled(t *testing.T) {
+	childT10(t, "t10-hidden-vm", "T10 not settled: 1 VMs of the test still neither running nor gone", 10)
 }
 
 func TestM2_FakeT10OtherVMFailsDuringSample(t *testing.T) {
@@ -1178,8 +1317,9 @@ func TestM2_T10Helpers(t *testing.T) {
 		t.Errorf("m2CountTenant() = %+v, want %+v", got, want)
 	}
 
-	if m2T10Lifetime != 40*time.Minute || m2T10WorstCase != 43*time.Minute || m2SuggestTimeout(m2T10WorstCase+m2T10Margin) != 60 {
-		t.Errorf("T10 lifetime %s, worst case %s, suggested -timeout %dm; want 40m, 43m and 60m",
+	if m2T10Lifetime != 46*time.Minute+30*time.Second || m2T10WorstCase != 49*time.Minute+30*time.Second ||
+		m2SuggestTimeout(m2T10WorstCase+m2T10Margin) != 70 {
+		t.Errorf("T10 lifetime %s, worst case %s, suggested -timeout %dm; want 46m30s, 49m30s and 70m",
 			m2T10Lifetime, m2T10WorstCase, m2SuggestTimeout(m2T10WorstCase+m2T10Margin))
 	}
 }
