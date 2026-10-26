@@ -7,7 +7,8 @@ the GitLab Runner Docker Autoscaler use Magalu Cloud virtual machines.
 ## How this project is developed
 
 Development is done by an AI agent team (Lead, Discovery, Dev and Validator)
-that follows the specification kept in `spec/`. The process follows the
+that follows a specification the maintainer keeps outside this repository. The
+process follows the
 [DORA 2025](https://dora.dev/research/2025/dora-report/) guidance on
 AI-assisted software development:
 
@@ -23,8 +24,7 @@ AI-assisted software development:
 ## Conventions
 
 - Code, identifiers, comments, log messages and error messages are written in
-  English. The README is bilingual (English and Portuguese) and the
-  specification in `spec/` is written in Portuguese.
+  English. The README is bilingual (English and Portuguese).
 - Commits follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
   The commit messages decide the next version (see [Releases](#releases)).
 - Versions follow [SemVer](https://semver.org/). Release tags look like `v1.2.3`

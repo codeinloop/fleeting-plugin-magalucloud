@@ -23,3 +23,5 @@ config.toml
 !docs/examples/config.toml
 
 /ci/release/node_modules/
+
+/spec/
