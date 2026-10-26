@@ -527,7 +527,7 @@ func TestResolveUserData(t *testing.T) {
 					t.Errorf("error %q does not contain %q", err, want)
 				}
 				if strings.Contains(err.Error(), "sss") {
-					t.Errorf("error leaks user_data content (SEC-002)")
+					t.Errorf("error leaks user_data content")
 				}
 				return
 			}
@@ -557,7 +557,7 @@ func TestResolveUserDataEncodingAndRedaction(t *testing.T) {
 	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
 		out := fmt.Sprintf(verb, r)
 		if strings.Contains(out, want) || strings.Contains(out, "fake-token-xyz") {
-			t.Errorf("%s of ResolvedConfig leaks user_data (SEC-002): %s", verb, out)
+			t.Errorf("%s of ResolvedConfig leaks user_data: %s", verb, out)
 		}
 	}
 }
@@ -573,7 +573,7 @@ func TestResolveReadErrorDoesNotLeak(t *testing.T) {
 		t.Fatalf("err = %v, want wrapped sentinel", err)
 	}
 	if strings.Contains(err.Error(), "fake-token-xyz") {
-		t.Errorf("error leaks user_data content (SEC-002)")
+		t.Errorf("error leaks user_data content")
 	}
 }
 

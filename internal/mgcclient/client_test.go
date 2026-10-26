@@ -296,7 +296,7 @@ func TestListInstancesPaginatesWithExpand(t *testing.T) {
 			t.Errorf("page %d: expand=%q lacks labels or network", i, q.Get("expand"))
 		}
 		if q.Has("name") {
-			t.Errorf("page %d: name filter sent (D-025)", i)
+			t.Errorf("page %d: name filter sent", i)
 		}
 		if r.Header.Get("X-API-Key") != testAPIKey {
 			t.Errorf("page %d: x-api-key header missing", i)
@@ -329,7 +329,7 @@ func TestListInstancesDefaultPageSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := env.rec.all()[0].URL.Query().Get("_limit"); got != "1000" {
-		t.Fatalf("_limit=%q, want 1000 (D-044)", got)
+		t.Fatalf("_limit=%q, want 1000", got)
 	}
 }
 
@@ -372,7 +372,7 @@ func TestListInstancesPaginationRules(t *testing.T) {
 			got, err := env.client.ListInstances(context.Background())
 			if c.wantErr {
 				if !errors.Is(err, ErrIncompleteListing) || got != nil {
-					t.Fatalf("got %d instances, err %v; want ErrIncompleteListing and no partial list (D-044)", len(got), err)
+					t.Fatalf("got %d instances, err %v; want ErrIncompleteListing and no partial list", len(got), err)
 				}
 			} else if err != nil || len(got) != c.total {
 				t.Fatalf("got %d instances, err %v", len(got), err)
@@ -416,7 +416,7 @@ func TestListInstancesShiftAndDuplicates(t *testing.T) {
 			env := newTestEnv(t, mux, func(o *options) { o.instancePage = 2 })
 			got, err := env.client.ListInstances(context.Background())
 			if !errors.Is(err, ErrIncompleteListing) || got != nil {
-				t.Fatalf("got %d instances, err %v; want ErrIncompleteListing (D-044)", len(got), err)
+				t.Fatalf("got %d instances, err %v; want ErrIncompleteListing", len(got), err)
 			}
 		})
 	}
@@ -571,7 +571,7 @@ func TestReadRetriesWaitOnLimiter(t *testing.T) {
 		t.Fatalf("ListInstances: %v", err)
 	}
 	if n := env.rec.count(http.MethodGet, "/compute/v1/instances"); n != 2 {
-		t.Fatalf("list attempted %d times, want 2 (REL-001)", n)
+		t.Fatalf("list attempted %d times, want 2", n)
 	}
 	if n := env.limiter.n.Load(); n != 2 {
 		t.Fatalf("limiter waits %d, want 2: the retry must be limited too (M10)", n)
@@ -681,7 +681,7 @@ func TestNoContentIsAnError(t *testing.T) {
 		assertNoSDKError(t, err)
 	}
 	if list != nil {
-		t.Fatal("204 on list read as an empty listing (D-044)")
+		t.Fatal("204 on list read as an empty listing")
 	}
 	if n := env.rec.count(http.MethodPost, "/compute/v1/instances"); n != 1 {
 		t.Fatalf("create attempted %d times", n)
@@ -710,7 +710,7 @@ func TestRedirectsAreRefused(t *testing.T) {
 		}
 	}
 	if n := len(other.all()); n != 0 {
-		t.Fatalf("redirect followed %d times: X-API-Key sent to another host (SEC-001)", n)
+		t.Fatalf("redirect followed %d times: X-API-Key sent to another host", n)
 	}
 }
 
@@ -749,14 +749,14 @@ func TestCreateInstanceBody(t *testing.T) {
 			t.Fatal("vpc sent although empty")
 		}
 		if _, ok := body["network_profile"]; ok {
-			t.Fatal("network_profile sent (D-030)")
+			t.Fatal("network_profile sent")
 		}
 		if _, ok := body["availability_zone"]; ok {
 			t.Fatal("availability_zone sent although empty")
 		}
 		labels, _ := body["labels"].([]any)
 		if len(labels) != 2 || labels[0] != "fleeting-group-ci" || labels[1] != "team-a" {
-			t.Fatalf("labels %v (D-037 order)", body["labels"])
+			t.Fatalf("labels %v, not in the expected order", body["labels"])
 		}
 		if body["name"] != "ci-0a1b2c3d" || body["ssh_key_name"] != "runner-key" ||
 			body["user_data"] != validCreateRequest().UserDataBase64 {
@@ -810,7 +810,7 @@ func TestCreateInstanceBody(t *testing.T) {
 		}
 	})
 	if env.limiter.n.Load() != 0 {
-		t.Fatalf("create went through the read limiter (D-009)")
+		t.Fatalf("create went through the read limiter")
 	}
 }
 
@@ -843,7 +843,7 @@ func TestCreateInstanceValidation(t *testing.T) {
 				t.Fatal("accepted")
 			}
 			if strings.Contains(err.Error(), "secret-token") {
-				t.Fatal("user data leaked into the error (SEC-002)")
+				t.Fatal("user data leaked into the error")
 			}
 		})
 	}
@@ -865,7 +865,7 @@ func TestCreateInstanceAttemptedOnce(t *testing.T) {
 			t.Fatalf("got %v", err)
 		}
 		if n := env.rec.count(http.MethodPost, "/compute/v1/instances"); n != 1 {
-			t.Fatalf("create attempted %d times, want 1 (REL-002, D-028)", n)
+			t.Fatalf("create attempted %d times, want 1", n)
 		}
 		assertNoSDKError(t, err)
 	})
@@ -919,7 +919,7 @@ func TestCreateInstanceQuotaSlug(t *testing.T) {
 		t.Fatal("409 matched ErrNotFound")
 	}
 	if !strings.Contains(err.Error(), `slug "create_error_quota_vcpu"`) {
-		t.Fatalf("slug not in message: %q (REQ-010)", err)
+		t.Fatalf("slug not in message: %q", err)
 	}
 }
 
@@ -991,13 +991,13 @@ func TestCreateErrorNeverEchoesUserData(t *testing.T) {
 			}
 			msg := fmt.Sprintf("%v %+v %#v", err, err, err)
 			if leaksUserData(msg, encoded) {
-				t.Fatalf("user data leaked (SEC-002): %s", msg)
+				t.Fatalf("user data leaked: %s", msg)
 			}
 			if c.wantSlug == "" && apiErr.Message != "" {
 				t.Fatalf("raw create body kept: %q", apiErr.Message)
 			}
 			if leaksUserData(env.logs.String(), encoded) {
-				t.Fatal("user data logged (SEC-002)")
+				t.Fatal("user data logged")
 			}
 		})
 	}
@@ -1032,10 +1032,10 @@ func TestCreateErrorRedactsEchoingSlug(t *testing.T) {
 			}
 			msg := fmt.Sprintf("%v %+v %#v %s %q", err, err, err, err, err)
 			if leaksUserData(msg, encoded) {
-				t.Fatalf("user data leaked through the slug (SEC-002): %s", msg)
+				t.Fatalf("user data leaked through the slug: %s", msg)
 			}
 			if leaksUserData(env.logs.String(), encoded) {
-				t.Fatal("user data logged (SEC-002)")
+				t.Fatal("user data logged")
 			}
 		})
 	}
@@ -1108,7 +1108,7 @@ func TestDeleteInstance(t *testing.T) {
 		}
 		got := env.rec.all()[len(env.rec.all())-1].URL.Query().Get("delete_public_ip")
 		if got != strconv.FormatBool(deleteIP) {
-			t.Fatalf("delete_public_ip=%q, want %v (REQ-005)", got, deleteIP)
+			t.Fatalf("delete_public_ip=%q, want %v", got, deleteIP)
 		}
 	}
 
@@ -1122,10 +1122,10 @@ func TestDeleteInstance(t *testing.T) {
 		t.Fatalf("delete not retried: %v", err)
 	}
 	if deletes.Load() != 2 {
-		t.Fatalf("delete attempted %d times, want 2 (REL-001)", deletes.Load())
+		t.Fatalf("delete attempted %d times, want 2", deletes.Load())
 	}
 	if env.limiter.n.Load() != 0 {
-		t.Fatal("delete went through the read limiter (D-009)")
+		t.Fatal("delete went through the read limiter")
 	}
 }
 
@@ -1309,7 +1309,7 @@ func TestSSHKeysUseGlobalEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	if env.globalRec.count(http.MethodGet, "/profile/v0/ssh-keys") != 1 || env.rec.count(http.MethodGet, "/profile") != 0 {
-		t.Fatal("ssh keys not read from the global endpoint (D-043)")
+		t.Fatal("ssh keys not read from the global endpoint")
 	}
 	if env.rec.count(http.MethodGet, "/compute") != 2 || env.globalRec.count(http.MethodGet, "/compute") != 0 {
 		t.Fatal("regional reads moved to the global endpoint: the SSH key client must have its own core client (M12)")
@@ -1342,7 +1342,7 @@ func TestValidationReadErrors(t *testing.T) {
 			for i, err := range errs {
 				var apiErr *APIError
 				if !errors.As(err, &apiErr) || apiErr.StatusCode != status {
-					t.Errorf("call %d: got %v, want *APIError %d (D-043)", i, err, status)
+					t.Errorf("call %d: got %v, want *APIError %d", i, err, status)
 				}
 				assertNoSDKError(t, err)
 			}
@@ -1404,7 +1404,7 @@ func TestLimiterAppliesToReadsOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	if n := env.limiter.n.Load(); n != 0 {
-		t.Fatalf("writes waited on the limiter %d times (D-009)", n)
+		t.Fatalf("writes waited on the limiter %d times", n)
 	}
 
 	if _, err := env.client.ListInstances(ctx); err != nil {
@@ -1420,7 +1420,7 @@ func TestLimiterAppliesToReadsOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	if n := env.limiter.n.Load(); n != 4 {
-		t.Fatalf("reads waited on the limiter %d times, want 4 (D-021)", n)
+		t.Fatalf("reads waited on the limiter %d times, want 4", n)
 	}
 }
 
@@ -1430,7 +1430,7 @@ func TestDefaultLimiterRate(t *testing.T) {
 		t.Fatalf("unexpected limiter %T", newReadLimiter())
 	}
 	if l.Limit() != rate.Limit(5) || l.Burst() != 10 {
-		t.Fatalf("limit %v burst %d, want 5/s burst 10 (D-026, M11)", l.Limit(), l.Burst())
+		t.Fatalf("limit %v burst %d, want 5/s burst 10", l.Limit(), l.Burst())
 	}
 }
 
@@ -1463,7 +1463,7 @@ func TestAPIKeyNeverLogged(t *testing.T) {
 	}
 	var apiErr *APIError
 	if !errors.As(err3, &apiErr) || apiErr.StatusCode != http.StatusUnprocessableEntity || apiErr.Message != "" {
-		t.Fatalf("raw create body must be dropped (SEC-002): %#v", err3)
+		t.Fatalf("raw create body must be dropped: %#v", err3)
 	}
 	env.assertNoSecret(t, err1, err2, err3)
 
@@ -1473,11 +1473,11 @@ func TestAPIKeyNeverLogged(t *testing.T) {
 	}
 	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
 		if !strings.Contains(line, "[DEBUG]") {
-			t.Fatalf("SDK log above debug level (FACT-B2): %s", line)
+			t.Fatalf("SDK log above debug level: %s", line)
 		}
 	}
 	if strings.Contains(logs, validCreateRequest().UserDataBase64) {
-		t.Fatal("user data logged (SEC-002)")
+		t.Fatal("user data logged")
 	}
 }
 

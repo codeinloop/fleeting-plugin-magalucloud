@@ -66,10 +66,10 @@ func update(t *testing.T, g *InstanceGroup) map[string]provider.State {
 			t.Errorf("Update reported %s twice", id)
 		}
 		if !uuidRE.MatchString(id) {
-			t.Errorf("Update reported %q, want a UUID (REQ-015)", id)
+			t.Errorf("Update reported %q, want a UUID", id)
 		}
 		if st == provider.StateTimeout {
-			t.Errorf("Update reported %s as timeout, D-058 forbids it", id)
+			t.Errorf("Update reported %s as timeout, which must never be reported", id)
 		}
 		got[id] = st
 	})

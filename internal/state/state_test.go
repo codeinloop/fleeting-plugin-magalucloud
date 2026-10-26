@@ -317,7 +317,7 @@ func TestMapNeverTimeout(t *testing.T) {
 			for _, in := range []Input{within(st, status), expired(st, status), noCreatedAt(st, status),
 				selfDeleted(within(st, status)), selfDeleted(expired(st, status))} {
 				if got := Map(in); got.State == provider.StateTimeout {
-					t.Errorf("Map(%+v) = timeout, D-058 forbids it", in)
+					t.Errorf("Map(%+v) = timeout, which must never be reported", in)
 				}
 			}
 		}
