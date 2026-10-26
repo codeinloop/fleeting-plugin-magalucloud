@@ -1,53 +1,13 @@
-# Pipeline policy:
-#   - merge request pipelines: vet, lint, test (race + coverage), build
-#     linux/amd64 and linux/arm64, and a verified dist/ layout, plus a check of
-#     the semantic-release setup when it changes. Nothing is pushed anywhere.
-#   - a push to main (a merge) runs one job, semantic-release, and none of the
-#     checks (see workflow below). When the commits since the last vX.Y.Z tag
-#     call for a release, it pushes the next tag and creates the GitLab release
-#     with the generated notes. It never commits to main.
-#   - other branch push pipelines never run.
-#   - tag pipelines run every check again. For vX.Y.Z tags only they also
-#     publish: OCI artifact, keyless signature, checksums and the release asset
-#     links. These release jobs never run on branches or merge requests. The
-#     v0.0.0 tag is only the starting point for semantic-release: its pipelines
-#     never run.
-#   - "New pipeline" in the UI and scheduled pipelines still run the checks, on
-#     any ref. Pipelines started through the API or with a trigger token run only
-#     for tags; on branches they are filtered out.
-#   - a new commit on a merge request cancels the superseded pipeline, running
-#     jobs included. Release jobs and semantic-release are never cancelled.
-# This relies on project settings listed in CONTRIBUTING.md.
-# Runs on the GitLab.com SaaS shared runners: no runner tags are set.
-
 workflow:
   auto_cancel:
-    # Cancel every interruptible job of a superseded pipeline, running or not.
     on_new_commit: interruptible
   rules:
-    # Merge request pipelines carry all the checks.
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-    # v0.0.0 only marks the root commit as the starting point for
-    # semantic-release, so that the first release is 0.1.0. It is not a
-    # release: nothing runs for it.
     - if: $CI_COMMIT_TAG == "v0.0.0"
       when: never
-    # Tag pipelines run everything, so a release always re-verifies.
     - if: $CI_COMMIT_TAG
-    # Manual escape hatch: "New pipeline" in the UI and scheduled pipelines.
     - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule"
-    # A push to main runs only the semantic-release job. Every other job
-    # excludes this pipeline (.not_on_main_push and the release tag rules).
-    # The checks do not run again on main: the merge method is fast-forward,
-    # automatic rebase before merge is off, "Pipelines must succeed" is on and
-    # main is protected with push allowed to no one. So main only receives the
-    # same tree that a passing merge request pipeline tested (squash gives it a
-    # new SHA), and running the checks again would be a pure duplicate. If any
-    # of those settings change, this is no longer safe. In particular, with
-    # automatic rebase on, GitLab rebases at merge time and main gets a tree
-    # that no pipeline ran.
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
-    # Other branch push pipelines never run.
     - if: $CI_COMMIT_BRANCH
       when: never
 
@@ -60,8 +20,6 @@ stages:
 variables:
   GO_IMAGE: golang:1.26.0
   GOLANGCI_LINT_IMAGE: golangci/golangci-lint:v2.12.2-alpine
-  # Node.js for semantic-release and the release links. The full image ships
-  # git.
   NODE_IMAGE: node:24.21.0-trixie
   GOCOVER_COBERTURA_VERSION: v1.5.0
   FLEETING_ARTIFACT_VERSION: v0.0.0-20261022043510-eacd6bf42717
@@ -73,7 +31,6 @@ variables:
 
 default:
   image: $GO_IMAGE
-  # A new commit on a merge request cancels these jobs (workflow:auto_cancel).
   interruptible: true
   cache:
     key:
@@ -83,7 +40,6 @@ default:
       - .go/pkg/mod/
       - .cache/go-build/
 
-# The push to main runs only semantic-release, so every other job excludes it.
 .not_on_main_push: &not_on_main_push
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
@@ -106,20 +62,15 @@ lint:
   <<: *not_on_main_push
   image: $GOLANGCI_LINT_IMAGE
   script:
-    # The integration tag adds the M2 harness files to the default build.
     - golangci-lint run --build-tags integration ./...
 
 test:
   stage: check
   <<: *not_on_main_push
   variables:
-    # The race detector needs cgo; the golang image (Debian) ships gcc.
     CGO_ENABLED: "1"
   script:
     - go test -race -count=1 -covermode=atomic -coverprofile=coverage.txt ./...
-    # The M2 harness tests; the ones that call the API skip without M2_CONFIRM.
-    # Project or group CI variables override the YAML, so the guards are
-    # unset on the command itself.
     - env -u M2_CONFIRM -u MGC_API_KEY go test -tags integration -run '^TestM2_' -count=1 .
     - go tool cover -func=coverage.txt
     - go run github.com/boumenot/gocover-cobertura@${GOCOVER_COBERTURA_VERSION} < coverage.txt > coverage.xml
@@ -134,10 +85,6 @@ test:
         coverage_format: cobertura
         path: coverage.xml
 
-# Checks the semantic-release setup in merge requests that change it: installs
-# the pinned toolchain, lets semantic-release load the configuration and its
-# plugins (it stops there in a merge request pipeline), and runs
-# ci/release/check-config.mjs. It needs no token and publishes nothing.
 semantic-release-config:
   stage: check
   image: $NODE_IMAGE
@@ -171,8 +118,6 @@ build:
     paths:
       - out/
 
-# Assembles dist/<os>/<arch>/plugin, the layout fleeting-artifact reads, and
-# verifies it. It does not publish anything.
 package:
   stage: package
   <<: *not_on_main_push
@@ -187,43 +132,23 @@ package:
       - dist/
       - out/
 
-# Runs only for a push to main, that is a merge. semantic-release reads the
-# Conventional Commits since the last vX.Y.Z tag. When they call for a release,
-# it pushes the next tag and creates the GitLab release with the generated
-# notes; the tag pipeline then builds, signs and publishes the assets. Nothing
-# is committed to main. The tag is pushed with GITLAB_TOKEN, a project access
-# token (see CONTRIBUTING.md): a push made with the job token would not start
-# the tag pipeline.
 semantic-release:
   stage: release
   image: $NODE_IMAGE
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
-  # A release is never cancelled halfway, and runs one at a time. A run that
-  # finds main already moved on publishes nothing and leaves it to the newer
-  # run.
   interruptible: false
   resource_group: semantic-release
-  # Lets GITLAB_TOKEN be scoped to this environment, so that no other job gets
-  # it. The access action creates no deployment.
   environment:
     name: semantic-release
     action: access
   needs: []
   cache: []
   variables:
-    # semantic-release reads the whole history and every tag.
     GIT_DEPTH: "0"
   script:
     - npm ci --prefix ci/release --ignore-scripts --no-audit --no-fund
-    # The plain project URL, rather than the clone URL that embeds the job
-    # token, makes semantic-release push with GITLAB_TOKEN.
     - ci/release/node_modules/.bin/semantic-release --repository-url "${CI_PROJECT_URL}.git"
-
-# Everything below runs only for release tags (vX.Y.Z).
-# Each release job needs vet, lint and test, so a failing check cannot publish.
-# Release jobs are not interruptible: a release must never be cancelled halfway
-# through publishing.
 
 release-oci:
   stage: release
@@ -270,9 +195,6 @@ checksums:
       - release/SHA256SUMS
       - release/SHA256SUMS.bundle
 
-# semantic-release already created the release, with its notes, when it pushed
-# the tag. This job only adds the asset links to it, or creates the release if
-# it is missing. It is safe to retry. See ci/release/release-links.mjs.
 gitlab-release:
   stage: release
   image: $NODE_IMAGE

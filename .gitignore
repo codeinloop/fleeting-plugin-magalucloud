@@ -1,4 +1,3 @@
-# Build and release output
 /out/
 /dist/
 /tmp/
@@ -8,14 +7,12 @@ coverage.tmp
 *.test
 *.out
 
-# Editors and OS
 .idea/
 .vscode/
 *.swp
 .DS_Store
 Thumbs.db
 
-# Local secrets and state: never commit
 .env
 .env.*
 *.pem
@@ -25,5 +22,4 @@ Thumbs.db
 config.toml
 !docs/examples/config.toml
 
-# semantic-release toolchain installed by npm ci
 /ci/release/node_modules/

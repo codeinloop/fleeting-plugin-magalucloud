@@ -1,18 +1,3 @@
-// Adds the download links of a vX.Y.Z tag to its GitLab release. The
-// gitlab-release job runs it last in the tag pipeline, after the binaries,
-// checksums and signature bundle are in the generic package registry.
-//
-// semantic-release creates the release, with the generated notes, when it
-// pushes the tag. This script never changes the name or the notes of an
-// existing release. It creates the release only when it is missing, for
-// example after a tag pushed by hand. It is safe to run again: a link that
-// already matches is left alone, and a link with the same name or URL but
-// other details is updated.
-//
-// It authenticates with the CI/CD job token (JOB-TOKEN header). The Releases
-// and Release links APIs accept it, with the permissions of the user who
-// started the pipeline.
-
 const NAME = "fleeting-plugin-magalucloud";
 
 function requireEnv(name) {
@@ -73,7 +58,6 @@ async function call(method, url, body) {
   try {
     data = text ? JSON.parse(text) : null;
   } catch {
-    // Not JSON: keep the raw text for the error message.
   }
   return { status: response.status, data };
 }
@@ -102,7 +86,6 @@ async function ensureRelease() {
     description: `Release ${tag}. See the [commits](${projectUrl}/-/commits/${tag}) for the changes.`,
   });
   if (created.status === 409) {
-    // Created in the meantime, by semantic-release.
     console.log(`Release ${tag} was created in the meantime; keeping it.`);
     return;
   }

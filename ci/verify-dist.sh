@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Verifies the dist/<os>/<arch>/plugin layout read by fleeting-artifact.
-# Read-only: nothing is published. Uses only tools present in the golang image.
 set -euo pipefail
 
 DIST_PATH="${DIST_PATH:-dist}"
@@ -19,8 +17,6 @@ for arch in amd64 arm64; do
   echo "${plugin}: linux/${arch} OK"
 done
 
-# The amd64 binary runs on the CI runner: check that -ldflags -X reached it
-# (D-016) through the version subcommand provided by plugin.Main.
 expected="$(make -s print-version)"
 output="$("${DIST_PATH}/linux/amd64/plugin" version)"
 echo "${output}"

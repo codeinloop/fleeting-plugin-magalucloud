@@ -1,9 +1,3 @@
-// Smoke test of the semantic-release setup, for merge request pipelines that
-// change it. It needs no token and no access to the repository's tags: it
-// loads .releaserc.json, imports every plugin from ci/release/node_modules,
-// and runs the configured commit analyzer and release notes generator on
-// sample commits. Run it from the repository root after
-// `npm ci --prefix ci/release`.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
@@ -11,12 +5,9 @@ const config = JSON.parse(await readFile(new URL("../../.releaserc.json", import
 
 assert.deepEqual(Object.keys(config).sort(), ["branches", "plugins", "tagFormat"], "top-level keys");
 
-// Only main releases, and the tags match the release jobs' vX.Y.Z rule.
 assert.deepEqual(config.branches, ["main"], "branches");
 assert.equal(config.tagFormat, "v${version}", "tagFormat");
 
-// Exactly these plugins: nothing may commit to main, so no
-// @semantic-release/git or changelog plugin.
 const plugins = new Map(config.plugins.map((plugin) => (Array.isArray(plugin) ? plugin : [plugin, {}])));
 assert.deepEqual(
   [...plugins.keys()],
@@ -40,7 +31,6 @@ const commit = (message) => {
   return { hash: sequence.toString(16).padStart(40, "0"), message, committerDate: "2026-01-01T00:00:00Z" };
 };
 
-// The version bumps documented in CONTRIBUTING.md.
 const { analyzeCommits } = await import("@semantic-release/commit-analyzer");
 const bumps = [
   ["feat(provider): add a feature", "minor"],
@@ -63,8 +53,6 @@ for (const [message, expected] of bumps) {
   assert.equal(actual, expected, `release type for "${message.split("\n")[0]}"`);
 }
 
-// The notes render, link to GitLab, and never carry credentials from the
-// repository URL.
 const { generateNotes } = await import("@semantic-release/release-notes-generator");
 const notes = await generateNotes(plugins.get("@semantic-release/release-notes-generator"), {
   cwd,

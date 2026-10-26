@@ -23,12 +23,9 @@ GO_LDFLAGS ?= -s -w \
 
 TARGETS := $(foreach OSARCH,$(OS_ARCHS),$(OUT_PATH)/$(NAME)-$(subst /,-,$(OSARCH)))
 
-# Build every platform in OS_ARCHS, or a single one with
-# `make out/fleeting-plugin-magalucloud-linux-arm64`.
 .PHONY: build
 build: $(TARGETS)
 
-# The platform comes from the target name: <out>/<name>-<os>-<arch>.
 $(OUT_PATH)/$(NAME)-%: FORCE
 	@mkdir -p $(OUT_PATH)
 	GOOS=$(firstword $(subst -, ,$*)) GOARCH=$(lastword $(subst -, ,$*)) \
@@ -37,8 +34,6 @@ $(OUT_PATH)/$(NAME)-%: FORCE
 .PHONY: FORCE
 FORCE:
 
-# Lay the binaries out as fleeting-artifact expects: dist/<os>/<arch>/plugin.
-# Run after `make build`; it never rebuilds and never publishes.
 .PHONY: dist
 dist:
 	@for osarch in $(OS_ARCHS); do \

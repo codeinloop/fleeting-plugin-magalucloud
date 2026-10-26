@@ -65,15 +65,12 @@ linters:
         - -ST1021
         - -ST1022
 
-    # Stdout is the go-plugin handshake pipe once the plugin is serving.
-    # Writing to it breaks the plugin: log through hclog instead.
     forbidigo:
       forbid:
         - pattern: ^print(ln)?$
           msg: stdout is the go-plugin handshake pipe, use the hclog logger
         - pattern: ^fmt\.Print.*$
           msg: stdout is the go-plugin handshake pipe, use the hclog logger
-        # Also catches fmt.Fprint*(os.Stdout, ...) and any other direct use.
         - pattern: ^os\.Stdout$
           msg: stdout is the go-plugin handshake pipe, use the hclog logger
 
