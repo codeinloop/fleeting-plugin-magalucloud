@@ -16,44 +16,28 @@ import (
 	"time"
 )
 
-// Targeted tests of the harness's safety wiring, against the fake tenant:
-// each one fails when a guard is disconnected, such as the security group
-// gate of T02, the abort of the later tests, the deadline check, the halt
-// the watchdog raises, the cleanup of IDs whose ledger line failed, the
-// ledger lines of the plugin's VMs, and T05's ledger check.
-//
-// Some guards act by failing the run, and a failed subtest fails its
-// parent, so those scenarios run in a child test binary (TestM2_FakeChild)
-// that reports to its parent what the run did. The child never sees the
-// API key or M2_CONFIRM.
-
-// The child's scenario and the file of its report.
 const (
 	m2ChildScenarioEnv = "M2_FAKE_CHILD"
 	m2ChildReportEnv   = "M2_FAKE_CHILD_REPORT"
 )
 
-// m2ChildRun is what one entry test did in a child.
 type m2ChildRun struct {
 	Name   string
 	Passed bool
-	// Requests counts the requests the fake received during the run, and
-	// Writes renders each non-GET one as "METHOD path-template (helper)".
+
 	Requests int
 	Writes   []string
 	Summary  []string
-	// Problems are the fake audit's findings after the run.
+
 	Problems []string
 }
 
-// m2ChildReport is what a child hands its parent.
 type m2ChildReport struct {
 	Runs []m2ChildRun
-	// Output is the child's test output, set by the parent.
+
 	Output string `json:"-"`
 }
 
-// Run returns the run named name, failing the test without it.
 func (r m2ChildReport) Run(t *testing.T, name string) m2ChildRun {
 	t.Helper()
 	i := slices.IndexFunc(r.Runs, func(run m2ChildRun) bool { return run.Name == name })
@@ -63,7 +47,6 @@ func (r m2ChildReport) Run(t *testing.T, name string) m2ChildRun {
 	return r.Runs[i]
 }
 
-// m2ChildScenarios are the scenarios a child can run.
 var m2ChildScenarios = map[string]func(*testing.T) m2ChildReport{
 	"env-before-fake":   m2ChildEnvBeforeFake,
 	"foreign-sg":        m2ChildForeignSG,
@@ -77,16 +60,16 @@ var m2ChildScenarios = map[string]func(*testing.T) m2ChildReport{
 	"t10-pending-fails": m2ChildT10PendingFails,
 	"t10-other-fails":   m2ChildT10OtherFails,
 	"t04b-stuck":        m2ChildT04bStuck,
-	// Any label over 30 characters refuses the base labels; a third label is
-	// refused in the other.
+
 	"t04b-base-refused": m2ChildT04bRule(func(ls []string) bool {
 		return slices.ContainsFunc(ls, func(l string) bool { return len(l) > 30 })
 	}),
 	"t04b-two-labels": m2ChildT04bRule(func(ls []string) bool { return len(ls) > 2 }),
+	"t11-stuck":       m2ChildT11Stuck,
+	"t11-leaves-vm":   m2ChildT11Leaving(m2FakeTenant),
+	"t11-foreign-sg":  m2ChildT11Leaving(m2FakeForeignSG),
 }
 
-// TestM2_FakeChild runs a scenario for a parent test and writes its report.
-// It skips unless a parent started it.
 func TestM2_FakeChild(t *testing.T) {
 	scenario := os.Getenv(m2ChildScenarioEnv)
 	if scenario == "" {
@@ -105,15 +88,12 @@ func TestM2_FakeChild(t *testing.T) {
 	}
 }
 
-// m2ChildEnviron is env without the M2 variables and the API key.
 func m2ChildEnviron(env []string) []string {
 	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
 		return strings.HasPrefix(kv, "M2_") || strings.HasPrefix(kv, APIKeyEnv+"=")
 	})
 }
 
-// m2RunChild runs scenario in a child test binary with the given -timeout
-// and returns its report. The child's output is logged if the test fails.
 func m2RunChild(t *testing.T, scenario string, timeout time.Duration) m2ChildReport {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "report.json")
@@ -138,7 +118,6 @@ func m2RunChild(t *testing.T, scenario string, timeout time.Duration) m2ChildRep
 	return rep
 }
 
-// m2ChildSession runs an entry test against f in a subtest and reports it.
 func m2ChildSession(t *testing.T, f *m2Fake, env *m2Env, name string, run func(*testing.T, *m2Env)) m2ChildRun {
 	before := len(f.Requests())
 	passed := t.Run(name, func(t *testing.T) { run(t, env) })
@@ -147,8 +126,6 @@ func m2ChildSession(t *testing.T, f *m2Fake, env *m2Env, name string, run func(*
 		Summary: env.sum.Lines(), Problems: m2FakeAuditProblems(f, env)}
 }
 
-// m2FakeWrites renders the non-GET requests as "METHOD path-template
-// (helper|plugin)", with " delete_public_ip=false" when the query says so.
 func m2FakeWrites(reqs []m2FakeReq) []string {
 	var out []string
 	for _, r := range reqs {
@@ -168,7 +145,6 @@ func m2FakeWrites(reqs []m2FakeReq) []string {
 	return out
 }
 
-// m2CountWrites counts the writes equal to want.
 func m2CountWrites(writes []string, want string) int {
 	n := 0
 	for _, w := range writes {
@@ -179,8 +155,6 @@ func m2CountWrites(writes []string, want string) int {
 	return n
 }
 
-// m2ChildEnvBeforeFake builds a fake run's environment before the fake is
-// installed, with a counting transport standing for the network.
 func m2ChildEnvBeforeFake(t *testing.T) m2ChildReport {
 	network := &m2CountingTransport{}
 	prev := http.DefaultTransport
@@ -190,8 +164,6 @@ func m2ChildEnvBeforeFake(t *testing.T) m2ChildReport {
 	return m2ChildReport{Runs: []m2ChildRun{{Name: "env", Passed: passed, Requests: int(network.n.Load())}}}
 }
 
-// m2ChildForeignSG runs session 1 on a tenant that adds a default security
-// group to every new VM.
 func m2ChildForeignSG(t *testing.T) m2ChildReport {
 	tenant := m2FakeTenant()
 	tenant.extraSG = m2FakeDefaultSG
@@ -200,8 +172,6 @@ func m2ChildForeignSG(t *testing.T) m2ChildReport {
 	return m2ChildReport{Runs: []m2ChildRun{m2ChildSession(t, f, env, "session1", m2RunSession1)}}
 }
 
-// m2ChildListingBlind runs session 1 on a tenant whose listing never shows
-// the VMs the plugin creates.
 func m2ChildListingBlind(t *testing.T) m2ChildReport {
 	tenant := m2FakeTenant()
 	tenant.hidePluginVMs = true
@@ -210,28 +180,25 @@ func m2ChildListingBlind(t *testing.T) m2ChildReport {
 	return m2ChildReport{Runs: []m2ChildRun{m2ChildSession(t, f, env, "session1", m2RunSession1)}}
 }
 
-// m2ChildShortDeadline runs each entry test with its real need against a
-// -timeout shorter than it.
 func m2ChildShortDeadline(t *testing.T) m2ChildReport {
 	f := m2InstallFake(t, m2FakeTenant())
-	// The fake zeroes the needs; m2InstallFake restores them when the test
-	// ends.
+
 	m2Session1Need = m2Session1WorstCase + m2Session1Margin
 	m2T10Need = m2T10WorstCase + m2T10Margin
 	m2T04bNeed = m2T04bWorstCase + m2T04bMargin
+	m2T11Need = m2T11WorstCase + m2T11Margin
 	s1 := m2FakeEnv(t, f, m2FakeSession)
 	t10 := m2FakeEnv(t, f, "20261025123046-beef")
 	t04b := m2FakeEnv(t, f, "20261025123047-cafe")
+	t11 := m2FakeEnv(t, f, "20261025123050-d11d")
 	return m2ChildReport{Runs: []m2ChildRun{
 		m2ChildSession(t, f, s1, "session1", m2RunSession1),
 		m2ChildSession(t, f, t10, "T10", m2RunT10),
 		m2ChildSession(t, f, t04b, "T04b", m2RunT04b),
+		m2ChildSession(t, f, t11, "T11", m2RunT11),
 	}}
 }
 
-// A fake run's environment cannot be built before the fake is installed in
-// http.DefaultTransport, where the plugin's client would otherwise take the
-// network at Init.
 func TestM2_FakeEnvNeedsInstalledFake(t *testing.T) {
 	run := m2RunChild(t, "env-before-fake", time.Minute).Run(t, "env")
 	if run.Passed || run.Requests != 0 {
@@ -239,9 +206,6 @@ func TestM2_FakeEnvNeedsInstalledFake(t *testing.T) {
 	}
 }
 
-// T02 finds a security group other than the session's on its VMs with a
-// public IP: it deletes them at once and fails, and no later test of the
-// session creates anything.
 func TestM2_FakeForeignSGStopsSession1(t *testing.T) {
 	run := m2RunChild(t, "foreign-sg", 5*time.Minute).Run(t, "session1")
 	if run.Passed {
@@ -265,9 +229,6 @@ func TestM2_FakeForeignSGStopsSession1(t *testing.T) {
 	}
 }
 
-// The listing never shows the VMs the plugin creates, so T02 fails. Only
-// their ledger lines, written from the plugin's own log, let the session
-// cleanup find them by ID and delete them.
 func TestM2_FakeListingBlindSession1(t *testing.T) {
 	run := m2RunChild(t, "listing-blind", 5*time.Minute).Run(t, "session1")
 	if run.Passed {
@@ -286,14 +247,13 @@ func TestM2_FakeListingBlindSession1(t *testing.T) {
 	}
 }
 
-// Each entry test refuses a -timeout shorter than its worst case plus its
-// margin, before any request, and names the -timeout it needs.
 func TestM2_FakeShortDeadlineRefused(t *testing.T) {
 	rep := m2RunChild(t, "short-deadline", 10*time.Minute)
 	for _, tc := range []struct{ name, timeout string }{
 		{"session1", "-timeout 160m"},
 		{"T10", "-timeout 60m"},
 		{"T04b", "-timeout 200m"},
+		{"T11", "-timeout 70m"},
 	} {
 		run := rep.Run(t, tc.name)
 		if run.Passed || run.Requests != 0 {
@@ -305,8 +265,6 @@ func TestM2_FakeShortDeadlineRefused(t *testing.T) {
 	}
 }
 
-// m2FakeS1 is session 1's state after Setup, against the fake: the plugin
-// group initialized, nothing claimed, armed or created.
 func m2FakeS1(t *testing.T, env *m2Env) *m2S1 {
 	t.Helper()
 	s := &m2S1{env: env, plog: &m2LogBuffer{}, group: env.cfg.GroupName(),
@@ -325,8 +283,6 @@ func m2FakeS1(t *testing.T, env *m2Env) *m2S1 {
 	return s
 }
 
-// m2FakeS1VM adds a running member of the session group with a public IP,
-// as T02 leaves A1 and A2, recorded in the ledger with its IP.
 func m2FakeS1VM(t *testing.T, f *m2Fake, s *m2S1, role, suffix string) *m2S1VM {
 	t.Helper()
 	f.mu.Lock()
@@ -343,8 +299,6 @@ func m2FakeS1VM(t *testing.T, f *m2Fake, s *m2S1, role, suffix string) *m2S1VM {
 		PublicIPv4: ip.IP, PortID: vm.PortID, PublicIPID: ip.ID, IPInLedger: true, State: "running/completed"}
 }
 
-// m2FakeSessionCleanup runs the session cleanup and fails the test on
-// anything left.
 func m2FakeSessionCleanup(t *testing.T, env *m2Env) {
 	t.Helper()
 	rep := m2RunCleanup(t.Context(), env.client, env.ledger, env.cfg.Dir,
@@ -354,8 +308,6 @@ func m2FakeSessionCleanup(t *testing.T, env *m2Env) {
 	}
 }
 
-// Once session 1 is aborted, or the watchdog has fired, the tests that
-// would create or leak something skip before sending anything.
 func TestM2_FakeStoppedSession1CreatesNothing(t *testing.T) {
 	for _, stop := range []string{"abort", "halt"} {
 		t.Run(stop, func(t *testing.T) {
@@ -391,8 +343,6 @@ func TestM2_FakeStoppedSession1CreatesNothing(t *testing.T) {
 	}
 }
 
-// T05 leaks A2's public IP on purpose only when that IP is in the ledger,
-// where the cleanup finds it: otherwise it skips and sends nothing.
 func TestM2_FakeT05NeedsLedgeredIP(t *testing.T) {
 	f := m2InstallFake(t, m2FakeTenant())
 	env := m2FakeEnv(t, f, m2FakeSession)
@@ -416,8 +366,6 @@ func TestM2_FakeT05NeedsLedgeredIP(t *testing.T) {
 	m2FakeAudit(t, f, env)
 }
 
-// The watchdog of an armed session cleanup raises the halt before it
-// cleans: from then on no create starts, and the test fails.
 func TestM2_FakeWatchdogRaisesHalt(t *testing.T) {
 	f := m2InstallFake(t, m2FakeTenant())
 	env := m2FakeEnv(t, f, m2FakeSession)
@@ -441,8 +389,6 @@ func TestM2_FakeWatchdogRaisesHalt(t *testing.T) {
 	m2FakeAudit(t, f, env)
 }
 
-// A VM whose created line could not be written stays in this process's
-// memory, and the session cleanup still finds and deletes it.
 func TestM2_FakeUnrecordedIsCleaned(t *testing.T) {
 	f := m2InstallFake(t, m2FakeTenant())
 	env := m2FakeEnv(t, f, m2FakeSession)
@@ -456,7 +402,6 @@ func TestM2_FakeUnrecordedIsCleaned(t *testing.T) {
 	f.onHelperCreate = func(string, string) { setPath(broken) }
 	f.mu.Unlock()
 
-	// Neither the session group label nor a written ledger line selects it.
 	name := "m2t-" + m2FakeSession + "-" + m2RandomHex(4)
 	id, err := m2CreateVM(t.Context(), env, m2VMSpec{Name: name, Labels: []string{m2Label}})
 	f.mu.Lock()

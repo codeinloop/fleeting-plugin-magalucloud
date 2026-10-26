@@ -26,28 +26,19 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// A fake Magalu tenant for the tests of the harness's safety logic: the
-// session claim, the scope of the session cleanup, the ledger order, the
-// single-attempt creates, the halt and the whole of session 1.
-//
-// The helper client of a fake run gets the fake as its transport explicitly.
-// The plugin builds its own client at Init from http.DefaultTransport, so
-// m2InstallFake also puts the fake there for one test only, and m2FakeEnv
-// refuses to build a run until it is: the tests that call the real API, in
-// the same binary, are untouched. The fake refuses any host but
-// api.magalu.cloud and any request without the fake key: nothing here
-// reaches the network.
-
 const (
 	m2FakeKey     = "fake-m2-tenant-key-material-0000"
 	m2FakeSession = "20261025123045-abcd"
 	m2FakeOther   = "20261024090000-1111"
-	// m2FakeLonger extends this session's ID: its names and label share
-	// this session's as a prefix.
+
 	m2FakeLonger = m2FakeSession + "1"
 )
 
-// Pre-existing tenant resources, which no test may touch.
+const (
+	m2FakePrivateKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nm2-fake-private-key-material\n-----END OPENSSH PRIVATE KEY-----\n"
+	m2FakeSSHSource  = "100.24.0.10"
+)
+
 const (
 	m2FakeProdVM     = "00000000-0000-4000-d000-000000000001"
 	m2FakeProdPort   = "00000000-0000-4000-d000-000000000002"
@@ -70,21 +61,20 @@ type m2FakeVM struct {
 	Labels, SGs                     []string
 	CreatedAt                       time.Time
 	Gone                            bool
-	// hidden is how many more listings leave the VM out.
+
 	hidden int
-	// undeletable refuses every delete with a 409.
+
 	undeletable bool
-	// ErrorSlug is the asynchronous error of a VM left in a creation error.
+
 	ErrorSlug string
 }
 
-// m2FakeForever hides a VM from every listing.
 const m2FakeForever = math.MaxInt
 
 type m2FakeIP struct {
 	ID, IP, PortID, CreatedAt string
 	Gone                      bool
-	// hidden leaves the IP out of every listing; a read by ID still finds it.
+
 	hidden bool
 }
 
@@ -105,65 +95,45 @@ type m2Fake struct {
 	rules map[string][]map[string]any
 	seq   int
 
-	// Knobs.
 	restoreInherits bool
-	// postStatus answers the helper's create of a type (vm, snapshot,
-	// restore, security_group) with this status instead; 0 keeps the
-	// normal answer.
+
 	postStatus map[string]int
-	// createAnyway creates the resource even when postStatus refuses it.
+
 	createAnyway bool
-	// hideNewVMs leaves each new VM out of that many listings.
+
 	hideNewVMs int
-	// hidePluginVMs leaves every VM the plugin creates out of all listings;
-	// a read by ID still finds it.
+
 	hidePluginVMs bool
-	// extraSG is added to the security groups of every new VM, as a default
-	// group the API would add.
+
 	extraSG string
-	// onHelperCreate runs on each helper create, after the intent check;
-	// onPluginCreate on each VM create of the plugin, before the fake
-	// answers it.
+
 	onHelperCreate func(typ, name string)
 	onPluginCreate func(*http.Request)
-	// quota, when set, is how many VMs may hold quota at once, the
-	// pre-existing ones included. A create beyond it is refused with HTTP
-	// 403 and quotaSlug at the root of the body or, with quotaAsync,
-	// accepted and then shown in status quotaStatus (by default
-	// creating_error_quota_instance) with quotaSlug and quotaMessage as the
-	// VM's error.
+
 	quota        int
 	quotaAsync   bool
 	quotaSlug    string
 	quotaStatus  string
 	quotaMessage string
-	// labelRule, when set, refuses with a 422 "generic" every VM create
-	// whose labels it matches; foldLabels lowercases the labels a VM keeps.
-	// maxProbeVMs is the most m2t-probe- VMs alive at once.
+
 	labelRule   func([]string) bool
 	foldLabels  bool
 	maxProbeVMs int
-	// stuckProbeDeletes refuses that many deletes of m2t-probe- VMs with a
-	// 409.
+
 	stuckProbeDeletes int
-	// rateLimitLabel answers 429 to every VM create that has this label.
+
 	rateLimitLabel string
-	// external are the IDs of resources a scenario adds as another
-	// workload's: the audit treats them as pre-existing.
+
 	external []string
-	// pluginCreates counts the plugin's VM creates. The one numbered
-	// provisioningCreate, from 1, stays in creation: it is provisioning.
+
 	pluginCreates      int
 	provisioningCreate int
 	provisioning       *m2FakeVM
-	// ledgerPath is checked on every helper create: its last line must be
-	// the intent of that create.
+
 	ledgerPath string
 	violations []string
 }
 
-// m2InstallFake makes f the tenant of every client built during the test,
-// and lifts the helper's read rate.
 func m2InstallFake(t *testing.T, f *m2Fake) *m2Fake {
 	t.Helper()
 	if f.rules == nil {
@@ -178,14 +148,19 @@ func m2InstallFake(t *testing.T, f *m2Fake) *m2Fake {
 	prevT10Sample, prevT10Sleep := m2T10SampleFor, m2T10Sleep
 	prevT04bRunning, prevT04bDelete := m2T04bRunningFor, m2T04bDeleteFor
 	prevListedFor, prevListedPoll := m2ListedFor, m2ListedPoll
+	prevT11Need, prevT11Observe, prevT11Gone := m2T11Need, m2T11ObserveFor, m2T11GoneFor
+	prevT11IP, prevT11SG, prevT11SGPoll, prevT11Skip := m2T11IPFor, m2T11SGFor, m2T11SGPoll, m2T11SkipExecute
 	m2RecheckEvery, m2RecheckFor = 10*time.Millisecond, 3*time.Second
 	m2ResolveEvery, m2ResolveFor = 10*time.Millisecond, 200*time.Millisecond
 	m2Session1Need, m2T10Need, m2T10Poll = 0, 0, 10*time.Millisecond
 	m2T10ReadyFor, m2T10GoneFor, m2T04bNeed = 2*time.Second, 2*time.Second, 0
-	// The plugin's creation pause is waited out by moving its clock.
+
 	m2T10SampleFor, m2T10Sleep = 2*time.Second, func(q *m2T10, d time.Duration) { q.skew.Add(int64(d)) }
 	m2T04bRunningFor, m2T04bDeleteFor = 2*time.Second, 2*time.Second
 	m2ListedFor, m2ListedPoll = 300*time.Millisecond, 10*time.Millisecond
+
+	m2T11Need, m2T11ObserveFor, m2T11GoneFor = 0, 20*time.Millisecond, 5*time.Second
+	m2T11IPFor, m2T11SGFor, m2T11SGPoll, m2T11SkipExecute = 2*time.Second, 2*time.Second, 10*time.Millisecond, true
 	t.Cleanup(func() {
 		http.DefaultTransport, m2ReadLimit = prevTransport, prevRate
 		m2RecheckEvery, m2RecheckFor = prevRecheck, prevRecheckFor
@@ -195,12 +170,12 @@ func m2InstallFake(t *testing.T, f *m2Fake) *m2Fake {
 		m2T10SampleFor, m2T10Sleep = prevT10Sample, prevT10Sleep
 		m2T04bRunningFor, m2T04bDeleteFor = prevT04bRunning, prevT04bDelete
 		m2ListedFor, m2ListedPoll = prevListedFor, prevListedPoll
+		m2T11Need, m2T11ObserveFor, m2T11GoneFor = prevT11Need, prevT11Observe, prevT11Gone
+		m2T11IPFor, m2T11SGFor, m2T11SGPoll, m2T11SkipExecute = prevT11IP, prevT11SG, prevT11SGPoll, prevT11Skip
 	})
 	return f
 }
 
-// m2FakeTenant returns a tenant with live workloads and other sessions'
-// resources, none of which a test may touch.
 func m2FakeTenant() *m2Fake {
 	old := time.Now().UTC().Add(-48 * time.Hour)
 	stamp := old.Format("2006-01-02T15:04:05.000000")
@@ -222,7 +197,6 @@ func m2FakeTenant() *m2Fake {
 	}
 }
 
-// m2FakeOtherLedger writes another session's ledger, naming its resources.
 func m2FakeOtherLedger(t *testing.T, dir string) {
 	t.Helper()
 	l, err := m2OpenLedger(dir, m2FakeOther, RegionBRSE1)
@@ -240,16 +214,18 @@ func m2FakeOtherLedger(t *testing.T, dir string) {
 	}
 }
 
-// m2FakeEnv builds the environment of a run of session against the fake,
-// which must be installed first: the plugin's client takes
-// http.DefaultTransport at Init.
 func m2FakeEnv(t *testing.T, f *m2Fake, session string) *m2Env {
 	t.Helper()
 	if err := m2CheckFakeInstalled(f); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(APIKeyEnv, m2FakeKey)
-	vars := map[string]string{"M2_SSH_KEY_NAME": "m2t-key", "M2_SESSION": session}
+	key := filepath.Join(t.TempDir(), "id_m2_fake")
+	if err := os.WriteFile(key, []byte(m2FakePrivateKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vars := map[string]string{"M2_SSH_KEY_NAME": "m2t-key", "M2_SESSION": session, "M2_SSH_KEY_PATH": key,
+		"M2_SSH_SOURCE_IP": m2FakeSSHSource}
 	cfg, err := m2LoadConfig(func(k string) (string, bool) { v, ok := vars[k]; return v, ok }, t.TempDir(), time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -262,9 +238,6 @@ func m2FakeEnv(t *testing.T, f *m2Fake, session string) *m2Env {
 	return env
 }
 
-// m2CheckFakeInstalled refuses a fake run unless f is http.DefaultTransport,
-// which the plugin's client takes at Init: otherwise the plugin would reach
-// the real API while the helper talks to the fake.
 func m2CheckFakeInstalled(f *m2Fake) error {
 	if f == nil || http.DefaultTransport != http.RoundTripper(f) {
 		return errors.New("the fake tenant is not http.DefaultTransport: call m2InstallFake before m2FakeEnv")
@@ -277,14 +250,12 @@ func (f *m2Fake) id() string {
 	return fmt.Sprintf("00000000-0000-4000-c000-%012d", f.seq)
 }
 
-// Requests returns the requests so far.
 func (f *m2Fake) Requests() []m2FakeReq {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.reqs)
 }
 
-// posts counts the creates sent to path.
 func (f *m2Fake) posts(path string) int {
 	n := 0
 	for _, r := range f.Requests() {
@@ -295,8 +266,6 @@ func (f *m2Fake) posts(path string) int {
 	return n
 }
 
-// checkIntent records a violation unless the ledger's last line is the
-// intent of this create, then runs the onHelperCreate hook.
 func (f *m2Fake) checkIntent(typ, name string) {
 	if f.onHelperCreate != nil {
 		defer f.onHelperCreate(typ, name)
@@ -314,7 +283,6 @@ func (f *m2Fake) checkIntent(typ, name string) {
 	}
 }
 
-// RoundTrip implements http.RoundTripper.
 func (f *m2Fake) RoundTrip(r *http.Request) (*http.Response, error) {
 	var body []byte
 	if r.Body != nil {
@@ -365,7 +333,6 @@ func m2FakePage[T any](items []T, q url.Values) ([]T, map[string]any) {
 	return page, map[string]any{"page": map[string]any{"offset": off, "limit": lim, "count": len(page), "total": total}}
 }
 
-// json renders the IP as the API does: a detached one has a null port_id.
 func (ip *m2FakeIP) json() map[string]any {
 	m := map[string]any{"id": ip.ID, "public_ip": ip.IP, "status": "created", "created_at": ip.CreatedAt, "port_id": nil}
 	if ip.PortID != "" {
@@ -398,8 +365,6 @@ func (f *m2Fake) vmJSON(vm *m2FakeVM) map[string]any {
 	return out
 }
 
-// quotaHeld counts the VMs that hold quota: the live ones not in a
-// creation error.
 func (f *m2Fake) quotaHeld() int {
 	n := 0
 	for _, vm := range f.vms {
@@ -410,7 +375,6 @@ func (f *m2Fake) quotaHeld() int {
 	return n
 }
 
-// m2FakeCreate is the part of a create body the fake reads.
 type m2FakeCreate struct {
 	Name     string   `json:"name"`
 	Labels   []string `json:"labels"`
@@ -420,7 +384,6 @@ type m2FakeCreate struct {
 	Network *m2FakeNetwork `json:"network"`
 }
 
-// m2FakeNetwork is the network part of a VM create body.
 type m2FakeNetwork struct {
 	AssociatePublicIP *bool `json:"associate_public_ip"`
 	Interface         *struct {
@@ -430,7 +393,6 @@ type m2FakeNetwork struct {
 	} `json:"interface"`
 }
 
-// newPrivateVM adds a VM without a public IP, as a test fixture.
 func (f *m2Fake) newPrivateVM(name string, labels []string) *m2FakeVM {
 	return f.newVM(m2FakeCreate{Name: name, Network: &m2FakeNetwork{AssociatePublicIP: m2Ptr(false)}}, labels)
 }
@@ -460,8 +422,6 @@ func (f *m2Fake) newVM(req m2FakeCreate, labels []string) *m2FakeVM {
 	return vm
 }
 
-// refuse answers a helper create of typ with the configured status, if
-// any; it reports whether the create must still happen.
 func (f *m2Fake) refuse(typ string, helper bool) (int, bool) {
 	st := f.postStatus[typ]
 	if !helper || st == 0 {
@@ -623,7 +583,7 @@ func (f *m2Fake) route(method, path string, q url.Values, body []byte, helper bo
 			case http.MethodDelete:
 				x.Gone = true
 				return http.StatusNoContent, ""
-			case http.MethodPost: // restore
+			case http.MethodPost:
 				if helper {
 					f.checkIntent(m2TypeVM, req.Name)
 				}
@@ -722,15 +682,10 @@ func (f *m2Fake) route(method, path string, q url.Values, body []byte, helper bo
 	return http.StatusBadRequest, errBody("fake_unrouted " + method + " " + p)
 }
 
-// m2FakeSettings is the runner's connector config for the plugin's Init.
 func m2FakeSettings() provider.Settings {
 	return provider.Settings{ConnectorConfig: provider.ConnectorConfig{Username: m2DefaultUsername}}
 }
 
-// m2FakeAudit checks the tenant after a run: nothing it created is left,
-// nothing pre-existing (m2FakePreexisting and extra) was touched or even
-// read by ID, every helper create had its intent line first, and no output
-// leaks.
 func m2FakeAudit(t *testing.T, f *m2Fake, env *m2Env, extra ...string) {
 	t.Helper()
 	for _, p := range m2FakeAuditProblems(f, env, extra...) {
@@ -738,8 +693,6 @@ func m2FakeAudit(t *testing.T, f *m2Fake, env *m2Env, extra ...string) {
 	}
 }
 
-// m2FakeAuditProblems is m2FakeAudit's findings, for a run whose own outcome
-// is reported elsewhere.
 func m2FakeAuditProblems(f *m2Fake, env *m2Env, extra ...string) []string {
 	var problems []string
 	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
@@ -790,7 +743,8 @@ func m2FakeAuditProblems(f *m2Fake, env *m2Env, extra ...string) []string {
 		add("creates without their intent line first: %q", violations)
 	}
 	for _, line := range env.sum.Lines() {
-		for _, bad := range []string{m2FakeKey, "acme-corp", "someone@example.com", "198.51.100.77", "203.0.113."} {
+		for _, bad := range []string{m2FakeKey, "acme-corp", "someone@example.com", "198.51.100.77", "203.0.113.",
+			"m2-fake-private-key-material", m2FakeSSHSource} {
 			if strings.Contains(line, bad) {
 				add("summary leaks %q: %q", bad, line)
 			}
@@ -800,13 +754,13 @@ func m2FakeAuditProblems(f *m2Fake, env *m2Env, extra ...string) []string {
 		}
 	}
 	raw, err := os.ReadFile(filepath.Join(env.cfg.LogDir(), env.raw.Name))
-	if err != nil || bytes.Contains(raw, []byte(m2FakeKey)) {
-		add("raw log: read error %v, has the key %v", err, bytes.Contains(raw, []byte(m2FakeKey)))
+	if err != nil || bytes.Contains(raw, []byte(m2FakeKey)) || bytes.Contains(raw, []byte("m2-fake-private-key-material")) {
+		add("raw log: read error %v, has the key %v, has the private key %v", err, bytes.Contains(raw, []byte(m2FakeKey)),
+			bytes.Contains(raw, []byte("m2-fake-private-key-material")))
 	}
 	return problems
 }
 
-// m2FakeSession1 runs session 1 against tenant in a subtest and audits it.
 func m2FakeSession1(t *testing.T, tenant *m2Fake) (*m2Fake, *m2Env) {
 	f := m2InstallFake(t, tenant)
 	env := m2FakeEnv(t, f, m2FakeSession)
@@ -830,8 +784,7 @@ func TestM2_FakeSession1(t *testing.T) {
 			t.Errorf("summary lacks %q", want)
 		}
 	}
-	// Each helper create is a single POST: two VMs from the plugin, a
-	// snapshot, a restore and D2.
+
 	if n := f.posts("/compute/v1/snapshots"); n != 1 {
 		t.Errorf("%d snapshot creates, want 1", n)
 	}
@@ -850,8 +803,6 @@ func TestM2_FakeSession1RestoreInherits(t *testing.T) {
 	}
 }
 
-// Another run uses the same session: its VM carries the session's group
-// label. The claim fails, nothing is armed, and nothing is deleted.
 func TestM2_FakeClaimCollision(t *testing.T) {
 	tenant := m2FakeTenant()
 	tenant.vms = append(tenant.vms, &m2FakeVM{ID: "00000000-0000-4000-d000-000000000051",
@@ -876,7 +827,6 @@ func TestM2_FakeClaimCollision(t *testing.T) {
 		t.Error("a failed claim wrote the session ledger")
 	}
 
-	// The lock stays: the session can never be claimed again.
 	tenant.mu.Lock()
 	tenant.vms = tenant.vms[:len(tenant.vms)-1]
 	tenant.mu.Unlock()
@@ -884,7 +834,6 @@ func TestM2_FakeClaimCollision(t *testing.T) {
 		t.Errorf("second claim = %v, want the session refused as used", err)
 	}
 
-	// A fresh session claims fine.
 	env2 := m2FakeEnv(t, f, "20261025123046-beef")
 	if err := m2ClaimSession(t.Context(), env2); err != nil || m2Armable(env2) != nil {
 		t.Errorf("fresh session: claim %v, armable %v", err, m2Armable(env2))
@@ -895,9 +844,6 @@ func TestM2_FakeClaimCollision(t *testing.T) {
 	}
 }
 
-// The session cleanup on a tenant with other sessions' resources: it reads
-// only its own ledger, selects VMs by the exact group label, and deletes
-// what is its own, in order.
 func TestM2_FakeScopedCleanup(t *testing.T) {
 	f := m2InstallFake(t, m2FakeTenant())
 	env := m2FakeEnv(t, f, m2FakeSession)
@@ -908,7 +854,7 @@ func TestM2_FakeScopedCleanup(t *testing.T) {
 	a2 := f.newVM(m2FakeCreate{Name: "m2t-" + m2FakeSession + "-0c0c0c0c"}, []string{label, m2Label})
 	leaked := f.ipOfPort(a2.PortID)
 	a2.Gone, leaked.PortID = true, ""
-	// The other session's VM carries a label that starts like this one's.
+
 	labelOnly := &m2FakeVM{ID: f.id(), Name: "web-2", Labels: []string{label}, State: "running", Status: "completed"}
 	f.vms = append(f.vms, labelOnly)
 	snap := &m2FakeNamed{ID: f.id(), Name: "m2t-snap-" + m2FakeSession}
@@ -943,8 +889,6 @@ func TestM2_FakeScopedCleanup(t *testing.T) {
 	}
 	m2FakeAudit(t, f, env, labelOnly.ID)
 
-	// The order: VM deletes come before the detached IP's, which come before
-	// the snapshot's and the security group's.
 	var order []string
 	for _, rq := range f.Requests() {
 		if rq.Method == http.MethodDelete {
@@ -965,12 +909,9 @@ func TestM2_FakeScopedCleanup(t *testing.T) {
 	}
 }
 
-// A VM the plugin created shows in the listing only late: the session
-// cleanup takes the inventory again and deletes it.
 func TestM2_FakeListingLag(t *testing.T) {
 	tenant := m2FakeTenant()
-	// Left out of the first three listings: the first pass and the first
-	// recheck miss it, the second recheck finds it.
+
 	tenant.hideNewVMs = 3
 	f := m2InstallFake(t, tenant)
 	env := m2FakeEnv(t, f, m2FakeSession)
@@ -992,17 +933,12 @@ func TestM2_FakeListingLag(t *testing.T) {
 	m2FakeAudit(t, f, env)
 }
 
-// m2FakeSweepCleanup is the session cleanup of the sweep tests.
 func m2FakeSweepCleanup(ctx context.Context, env *m2Env, apply bool) *m2CleanupReport {
 	return m2RunCleanup(ctx, env.client, env.ledger, env.cfg.Dir,
 		m2CleanupOptions{Apply: apply, Session: m2FakeSession, VMWait: 200 * time.Millisecond, Poll: 10 * time.Millisecond},
 		func(string, ...any) {})
 }
 
-// The listing never shows a VM the plugin created, nor a detached public IP
-// of the ledger, while their IDs answer. The rechecks find nothing, so only
-// the ledger read by ID sees them: a dry run names them and touches
-// nothing, and the session cleanup deletes both and confirms them gone.
 func TestM2_FakeLedgerSweep(t *testing.T) {
 	f := m2InstallFake(t, m2FakeTenant())
 	env := m2FakeEnv(t, f, m2FakeSession)
@@ -1069,10 +1005,6 @@ func TestM2_FakeLedgerSweep(t *testing.T) {
 	m2FakeAudit(t, f, env)
 }
 
-// What the session cleanup cannot confirm gone counts as left, each one by
-// name, and fails the armed cleanup: a VM that refuses its delete, a ledger
-// ID that now names a VM without the m2t- prefix, which is never touched,
-// and a record of another region, which this client cannot read.
 func TestM2_FakeLedgerSweepUnconfirmed(t *testing.T) {
 	f := m2InstallFake(t, m2FakeTenant())
 	env := m2FakeEnv(t, f, m2FakeSession)
@@ -1124,7 +1056,6 @@ func TestM2_FakeLedgerSweepUnconfirmed(t *testing.T) {
 		}
 	}
 
-	// Once the VM accepts its delete, the cleanup removes it.
 	f.mu.Lock()
 	stuck.undeletable = false
 	f.mu.Unlock()
@@ -1133,7 +1064,7 @@ func TestM2_FakeLedgerSweepUnconfirmed(t *testing.T) {
 	}
 	f.mu.Lock()
 	stuckGone, renamedGone := stuck.Gone, renamed.Gone
-	renamed.Gone = true // a human removes it in the console
+	renamed.Gone = true
 	f.mu.Unlock()
 	if !stuckGone || renamedGone {
 		t.Errorf("stuck VM deleted %v, renamed VM deleted %v; want true, false", stuckGone, renamedGone)
@@ -1141,9 +1072,6 @@ func TestM2_FakeLedgerSweepUnconfirmed(t *testing.T) {
 	m2FakeAudit(t, f, env)
 }
 
-// A create is one POST, after its intent line. An ambiguous failure is
-// resolved by the unique exact name when the resource exists, and leaves
-// the intent open, named in the report, when it does not.
 func TestM2_FakeCreates(t *testing.T) {
 	tenant := m2FakeTenant()
 	tenant.postStatus = map[string]int{m2TypeSnapshot: http.StatusServiceUnavailable}
@@ -1171,7 +1099,6 @@ func TestM2_FakeCreates(t *testing.T) {
 		t.Errorf("the report does not name the open intent: %q", rep.Lines())
 	}
 
-	// The same 503, but the API created the VM anyway: resolved by name.
 	tenant.mu.Lock()
 	tenant.postStatus, tenant.createAnyway = map[string]int{m2TypeVM: http.StatusBadGateway}, true
 	tenant.mu.Unlock()
@@ -1191,7 +1118,6 @@ func TestM2_FakeCreates(t *testing.T) {
 		t.Errorf("cleanup after the resolved create: left %d, errors %v", rep.Left(), rep.Errs)
 	}
 
-	// A refused create (4xx) closes its intent: nothing may exist.
 	tenant.mu.Lock()
 	tenant.postStatus, tenant.createAnyway = map[string]int{m2TypeVM: http.StatusBadRequest}, false
 	tenant.mu.Unlock()
@@ -1204,9 +1130,6 @@ func TestM2_FakeCreates(t *testing.T) {
 	m2FakeAudit(t, f, env)
 }
 
-// Once the watchdog has fired, no create starts: the helper's are refused
-// before their intent line, and the plugin's Increase stops on its
-// context.
 func TestM2_FakeHalt(t *testing.T) {
 	f := m2InstallFake(t, m2FakeTenant())
 	env := m2FakeEnv(t, f, m2FakeSession)
@@ -1249,16 +1172,11 @@ func TestM2_FakeHalt(t *testing.T) {
 	m2FakeAudit(t, f, env)
 }
 
-// The ledger read by ID deletes a public IP only under the public IP rule.
-// A ledgered IP attached to a port, one whose ledger owner lacks the m2t-
-// prefix, and one at another address than the ledger's are never touched:
-// each is reported as not confirmed deleted, with why, and counts as left.
 func TestM2_FakeLedgerSweepIPRule(t *testing.T) {
 	f := m2InstallFake(t, m2FakeTenant())
 	env := m2FakeEnv(t, f, m2FakeSession)
 	f.mu.Lock()
-	// Not M2 VMs: the first holds the attached IP, the other two left their
-	// IPs detached.
+
 	host := f.newVM(m2FakeCreate{Name: "web-7"}, nil)
 	attached := f.ipOfPort(host.PortID)
 	left8 := f.newVM(m2FakeCreate{Name: "web-8"}, nil)
@@ -1299,15 +1217,13 @@ func TestM2_FakeLedgerSweepIPRule(t *testing.T) {
 		if ip.Gone {
 			t.Errorf("public IP %s was deleted", ip.ID)
 		}
-		ip.Gone = true // a human removes it in the console
+		ip.Gone = true
 	}
 	host.Gone = true
 	f.mu.Unlock()
 	m2FakeAudit(t, f, env)
 }
 
-// m2CountingTransport fails every request and counts them: it stands for
-// the real network in the transport test.
 type m2CountingTransport struct{ n atomic.Int32 }
 
 func (c *m2CountingTransport) RoundTrip(*http.Request) (*http.Response, error) {
@@ -1315,10 +1231,6 @@ func (c *m2CountingTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("counting transport: blocked")
 }
 
-// The helper client uses the transport it was given, whatever
-// http.DefaultTransport holds. A fake run refuses to start until the fake
-// is http.DefaultTransport, where the plugin's client takes it at Init; and
-// a real run refuses a fake there.
 func TestM2_FakeTransport(t *testing.T) {
 	network := &m2CountingTransport{}
 	prev := http.DefaultTransport
