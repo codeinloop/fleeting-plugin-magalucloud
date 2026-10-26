@@ -231,7 +231,7 @@ func TestInitFailures(t *testing.T) {
 		{
 			name:    "snapshot_id set",
 			cfg:     func(c *PluginConfig) { c.SnapshotID = &snapshot },
-			want:    []string{"snapshot_id", "D-022"},
+			want:    []string{"snapshot_id is not supported in this version, use image"},
 			noCalls: true,
 		},
 		{
@@ -255,19 +255,19 @@ func TestInitFailures(t *testing.T) {
 		{
 			name:     "empty username",
 			settings: func(s *provider.Settings) { s.Username = "" },
-			want:     []string{"username", "D-048"},
+			want:     []string{"connector_config username is required"},
 			noCalls:  true,
 		},
 		{
 			name:     "winrm protocol rejected",
 			settings: func(s *provider.Settings) { s.Protocol = provider.ProtocolWinRM },
-			want:     []string{"protocol", "winrm", "D-050"},
+			want:     []string{`connector_config protocol "winrm" is not supported, only "ssh"`},
 			noCalls:  true,
 		},
 		{
 			name:     "winrm+https protocol rejected",
 			settings: func(s *provider.Settings) { s.Protocol = provider.ProtocolWinRMHttps },
-			want:     []string{"protocol", "winrm+https", "D-050"},
+			want:     []string{`connector_config protocol "winrm+https" is not supported, only "ssh"`},
 			noCalls:  true,
 		},
 		{

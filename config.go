@@ -203,7 +203,7 @@ func (c PluginConfig) Resolve(deps ResolveDeps) (*ResolvedConfig, error) {
 	}
 
 	if c.SnapshotID != nil {
-		errs = append(errs, errors.New("snapshot_id is not supported in this version, use image (D-022)"))
+		errs = append(errs, errors.New("snapshot_id is not supported in this version, use image"))
 	}
 
 	if !groupNameRE.MatchString(c.Name) {

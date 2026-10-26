@@ -74,11 +74,11 @@ func (g *InstanceGroup) Init(ctx context.Context, logger hclog.Logger, settings 
 		return provider.ProviderInfo{}, err
 	}
 	if settings.Username == "" {
-		return provider.ProviderInfo{}, errors.New("connector_config username is required (D-048)")
+		return provider.ProviderInfo{}, errors.New("connector_config username is required")
 	}
 
 	if settings.Protocol != "" && settings.Protocol != provider.ProtocolSSH {
-		return provider.ProviderInfo{}, fmt.Errorf("connector_config protocol %q is not supported, only %q (D-050)",
+		return provider.ProviderInfo{}, fmt.Errorf("connector_config protocol %q is not supported, only %q",
 			settings.Protocol, provider.ProtocolSSH)
 	}
 
@@ -284,7 +284,7 @@ func (g *InstanceGroup) Heartbeat(ctx context.Context, id string) error {
 
 		return context.Canceled
 	case err != nil:
-		g.logger.Warn("heartbeat could not read the instance, reporting it healthy (D-052)",
+		g.logger.Warn("heartbeat could not read the instance, reporting it healthy",
 			"instance", id, "err", err)
 		return nil
 	}

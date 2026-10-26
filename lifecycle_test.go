@@ -887,7 +887,7 @@ func TestIncreaseQuotaStops(t *testing.T) {
 			if logLine(logs, "[ERROR]", "creating instance failed", "slug="+slug) == "" {
 				t.Errorf("no error log with the slug:\n%s", logs)
 			}
-			if logLine(logs, "[WARN]", "D-053") == "" {
+			if logLine(logs, "[WARN]", "quota or capacity exhausted, stopping the remaining creations") == "" {
 				t.Errorf("no stop warn:\n%s", logs)
 			}
 		})

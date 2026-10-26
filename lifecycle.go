@@ -169,11 +169,11 @@ func (g *InstanceGroup) Update(ctx context.Context, fn func(instance string, sta
 			SelfDeleted:     g.tracker.isSelfDeleted(inst.ID),
 		})
 		if r.Unknown {
-			g.logger.Warn("instance has an unknown state or status literal, reporting it running (D-024)",
+			g.logger.Warn("instance has an unknown state or status literal, reporting it running",
 				"instance", inst.ID, "state", inst.State, "status", inst.Status)
 		}
 		if r.MissingCreatedAt {
-			g.logger.Warn("instance has no created_at, creation_timeout cannot apply (D-039)",
+			g.logger.Warn("instance has no created_at, creation_timeout cannot apply",
 				"instance", inst.ID, "state", inst.State, "status", inst.Status)
 		}
 
@@ -185,11 +185,11 @@ func (g *InstanceGroup) Update(ctx context.Context, fn func(instance string, sta
 		case state.ActionReissueDelete:
 
 			if !g.tracker.reissueDue(inst.ID, now) {
-				g.logger.Debug("delete of a self-deleted instance re-issued recently, waiting (D-061)",
+				g.logger.Debug("delete of a self-deleted instance re-issued recently, waiting",
 					"instance", inst.ID, "status", inst.Status)
 				break
 			}
-			g.logger.Info("re-issuing delete of a self-deleted instance (D-024)",
+			g.logger.Info("re-issuing delete of a self-deleted instance",
 				"instance", inst.ID, "status", inst.Status)
 			g.tracker.recordIP(inst)
 			g.deleteLogged(ctx, inst.ID)
@@ -255,7 +255,7 @@ func (g *InstanceGroup) checkPublicIPs(ctx context.Context, listed map[string]st
 	}
 	ips, err := g.client.ListPublicIPs(ctx)
 	if err != nil {
-		g.logger.Warn("could not list public IPs to check the ones of deleted instances (D-023)",
+		g.logger.Warn("could not list public IPs to check the ones of deleted instances",
 			"pending", len(gone), "err", err)
 		return
 	}
@@ -274,20 +274,20 @@ func (g *InstanceGroup) checkPublicIP(ctx context.Context, id string, p pendingI
 	}
 	ip := ips[idx]
 	if ip.PortID != "" {
-		g.logger.Info("public IP of deleted instance is now attached elsewhere, leaving it (D-054)",
+		g.logger.Info("public IP of deleted instance is now attached elsewhere, leaving it",
 			"instance", id, "address", p.address, "public_ip", ip.ID)
 		g.tracker.dropIP(id)
 		return
 	}
 	if p.vmCreatedAt.IsZero() || ip.CreatedAt.IsZero() {
-		g.logger.Warn("unattached public IP of deleted instance has no comparable created_at, leaving it (D-059)",
+		g.logger.Warn("unattached public IP of deleted instance has no comparable created_at, leaving it",
 			"instance", id, "address", p.address, "public_ip", ip.ID,
 			"vm_created_at", p.vmCreatedAt, "ip_created_at", ip.CreatedAt)
 		g.tracker.dropIP(id)
 		return
 	}
 	if d := ip.CreatedAt.Sub(p.vmCreatedAt).Abs(); d > publicIPWindow {
-		g.logger.Warn("unattached public IP with the address of a deleted instance was created at another time, leaving it (D-059)",
+		g.logger.Warn("unattached public IP with the address of a deleted instance was created at another time, leaving it",
 			"instance", id, "address", p.address, "public_ip", ip.ID,
 			"vm_created_at", p.vmCreatedAt, "ip_created_at", ip.CreatedAt)
 		g.tracker.dropIP(id)
@@ -295,11 +295,11 @@ func (g *InstanceGroup) checkPublicIP(ctx context.Context, id string, p pendingI
 	}
 	err := g.client.DeletePublicIP(ctx, ip.ID)
 	if err != nil && !errors.Is(err, mgcclient.ErrNotFound) {
-		g.logger.Warn("could not delete leaked public IP, will retry (D-023)",
+		g.logger.Warn("could not delete leaked public IP, will retry",
 			"instance", id, "address", p.address, "public_ip", ip.ID, "err", err)
 		return
 	}
-	g.logger.Warn("deleted leaked public IP of a deleted instance (D-023)",
+	g.logger.Warn("deleted leaked public IP of a deleted instance",
 		"instance", id, "address", p.address, "public_ip", ip.ID)
 	g.tracker.dropIP(id)
 }
@@ -336,7 +336,7 @@ func (g *InstanceGroup) Increase(ctx context.Context, n int) (int, error) {
 				g.pauseCreations(g.clock(), "name", name, "http_status", httpStatus(err), "slug", slug)
 			}
 			if isQuotaOrCapacity(slug) {
-				g.logger.Warn("quota or capacity exhausted, stopping the remaining creations (D-053)",
+				g.logger.Warn("quota or capacity exhausted, stopping the remaining creations",
 					"slug", slug, "requested", n, "created", len(created))
 				break
 			}
@@ -424,7 +424,7 @@ func (g *InstanceGroup) decreaseOne(ctx context.Context, id string) error {
 		g.logger.Debug("instance to delete is already gone", "instance", id)
 		return nil
 	case errors.As(err, &notMember):
-		g.logger.Warn("refusing to delete an instance outside the group (D-054)", "instance", id)
+		g.logger.Warn("refusing to delete an instance outside the group", "instance", id)
 		return fmt.Errorf("decrease: %w", err)
 	case err != nil:
 		g.logger.Error("could not read instance to delete", "instance", id, "err", err)

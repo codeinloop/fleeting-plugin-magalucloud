@@ -223,8 +223,8 @@ func TestSnapshotIDRejected(t *testing.T) {
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), "snapshot_id is not supported") || !strings.Contains(err.Error(), "D-022") {
-				t.Errorf("err = %v, want snapshot_id rejection citing D-022", err)
+			if err == nil || !strings.Contains(err.Error(), "snapshot_id is not supported in this version, use image") {
+				t.Errorf("err = %v, want the snapshot_id rejection", err)
 			}
 		})
 	}
